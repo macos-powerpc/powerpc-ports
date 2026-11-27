@@ -877,7 +877,12 @@ post-extract {
         set conf [open "${cargo.home}/config.toml" "a"]
 
         puts $conf "\[build\]"
-        puts $conf "rustc = \"${prefix}/bin/rustc\""
+        # maturin (cargo-config2) runs build.rustc for `--print cfg` when a cargo config has `[target.'cfg(..)']`
+        if {[option mrustc.cargo_shim]} {
+            puts $conf "rustc = \"${cargo.home}/bin/rustc\""
+        } else {
+            puts $conf "rustc = \"${prefix}/bin/rustc\""
+        }
         if {[option rust.flags] ne ""} {
             puts $conf "rustflags = \[\"[join [option rust.flags] {", "}]\"\]"
         }

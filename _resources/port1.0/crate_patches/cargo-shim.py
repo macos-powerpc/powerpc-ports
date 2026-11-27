@@ -32,7 +32,8 @@ This script answers those calls:
   overrides it. Linker arguments from `-C link-arg(s)` (after `--`, or in
   RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS) go to minicargo's `--link-arg`;
   `--remap-path-prefix` (the PortGroup's rust.remap, which maturin passes on
-  from cargo.home/config.toml) is dropped.
+  from cargo.home/config.toml) is dropped, and so are the `-C` flags that
+  don't apply to mrustc (strip, debuginfo, force-frame-pointers).
 - `cargo update` / `cargo generate-lockfile` (a Portfile's own `pre-build { system "cargo update" }`, as in
   py-pydantic_core, to make the sdist's Cargo.lock match cargo.crates): nothing to do, minicargo doesn't read
   Cargo.lock but resolves from the vendored crates, i.e. cargo.crates.
@@ -283,8 +284,9 @@ def check_platforms(platforms):
 
 
 def rustc_link_args(flags, where):
-    """Linker arguments in rustc flags: `-C link-arg=X`, `-C link-args=X Y`. `-C strip`, `-C split-debuginfo` and
-    `-C debuginfo` don't apply to mrustc's output, `--remap-path-prefix` is dropped; anything else is an error."""
+    """Linker arguments in rustc flags: `-C link-arg=X`, `-C link-args=X Y`. `-C strip`, `-C split-debuginfo`,
+    `-C debuginfo` and `-C force-frame-pointers` (pydantic-core's .cargo/config.toml) don't apply to mrustc's output,
+    `--remap-path-prefix` is dropped; anything else is an error."""
     link_args = []
     i = 0
     while i < len(flags):
@@ -310,7 +312,7 @@ def rustc_link_args(flags, where):
             link_args.append(value)
         elif name == "link-args":
             link_args += value.split()
-        elif name in ("strip", "split-debuginfo", "debuginfo"):
+        elif name in ("strip", "split-debuginfo", "debuginfo", "force-frame-pointers"):
             sys.stderr.write(f"{TOOL} (mrustc PortGroup stand-in): ignoring -C {opt} ({where})\n")
         else:
             die(f"unsupported rustc flag in {where}: -C {opt}")
