@@ -1,14 +1,14 @@
-# add all working Clang compilers to the variable compilers based on ${os.major}
+# Add all working Clang compilers to the variable compilers based on ${os.major}
 # (and temporarily compiler.cxx_standard)
 
-# When adding a new clang version here, make sure to update the
-# clang_dependency PortGroup, and add it to any new dependencies of the
-# new version.
+# When adding a new clang version here, make sure to update
+# the clang_dependency PortGroup, and add it to any new dependencies
+# of the new version.
 
-global os.platform compiler.cxx_standard
+global os.platform os.major compiler.cxx_standard
 
-# clang is useless on Darwin / PowerPC, let disable it globally
-if {${os.platform} eq "darwin" && [option configure.build_arch] in [list ppc ppc64]} {
+# clang is useless on Darwin PowerPC and unwanted on < 10.7, disable it globally there:
+if {${os.platform} eq "darwin" && ${os.major} < 11} {
     return
 }
 
