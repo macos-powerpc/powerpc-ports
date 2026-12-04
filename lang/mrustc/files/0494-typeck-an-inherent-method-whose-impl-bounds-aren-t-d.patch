@@ -1,0 +1,204 @@
+From 94bfa7dcf56ccbfe91e3fdcced1e8c1aaf80949f Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 2 Dec 2026 21:06:30 +0000
+Subject: [PATCH] typeck: an inherent method whose impl bounds aren't decided
+ yet waits for the receiver
+
+pydantic_core 2.50.5 (py314-pydantic_core, pyo3 0.30.1), the stop after
+the `#[unsafe(export_name)]` one, src/input/datetime.rs:750:
+
+    #[pymethods]
+    impl TzInfo {
+        #[new]
+        fn py_new(py: Python<'_>, seconds: f32) -> PyResult<Py<Self>> { .. }
+
+    datetime.rs:750-751 error:0: Failed to find an impl of
+      ::"pyo3-0_30_1_.."::internal::pyclass_init::IntoPyClassInitializer<..::TzInfo,>
+      for ::"pyo3-0_30_1_.."::instance::Py<..::TzInfo,>
+
+pyo3 0.30 picks the conversion of a `#[new]` return value by method lookup
+(src/internal/pyclass_init.rs:66-137). The wrapper has
+
+    let value = OkWrapper::new(&result).ok_wrap(result)?;
+    let initializer = tp_new_resolver::<TzInfo, _>(&value).resolve(value);
+
+and `resolve` exists three times, on types that `Deref` to one another:
+
+    impl<ClassT, ValueT> TpNewValueTypeResolver<ClassT, ValueT>
+        where ClassT: PyClass, ValueT: IntoPyClassInitializer<ClassT> { fn resolve(&self, value: ValueT) -> PyClassInitializer<ClassT> }
+    impl<S, B> TpNewTupleResolver<S, (S, B)> where .. { fn resolve(&self, value: (S, B)) -> PyClassInitializer<S> }
+    impl ResolveToArbitraryObject { fn resolve<ValueT>(&self, value: ValueT) -> ValueT }
+
+rustc takes an inherent method only if its impl's `where` clauses hold,
+and goes on to the next autoderef step otherwise. It checks expressions in
+order, so `ValueT` is known (`Py<TzInfo>`) when `resolve` is looked up:
+the first impl is out, the second doesn't match, the third is taken.
+
+Here the argument coercion that fixes `ValueT` had not run when the call
+was first visited. `_: IntoPyClassInitializer<TzInfo>` compared as "may
+hold", the first `resolve` was committed, and its bound failed later.  The
+same happens with every type known from the start (`tp_new_resolver::<T,
+_>(&v).resolve(v)` with `v: Py<T>`).
+
+A trait impl that only matches because of ivars in the receiver already
+makes the lookup wait (`defer_fuzzy_impls`).  The same now applies to
+an inherent method, when
+- its impl has a `where` clause on an impl parameter that is still an ivar in
+  the receiver, and
+- there is another candidate: a trait method at the same step, or any method
+  of that name further down the deref chain (or the chain can't be followed
+  yet).
+Without another candidate nothing changes (`map.insert(k, v)` on
+a `HashMap<_, _>` is taken at once, as before). A waiting call is looked up
+again when the receiver's ivars are known, and committed as before once
+nothing else makes progress, ahead of the fallbacks.
+
+Assisted-by: Claude Fable 5.2
+---
+
+diff --git a/src/hir_typeck/helpers.cpp b/src/hir_typeck/helpers.cpp
+index 3ba1d11e..39149cb3 100644
+--- a/src/hir_typeck/helpers.cpp
++++ b/src/hir_typeck/helpers.cpp
+@@ -5383,31 +5383,64 @@ unsigned int TraitResolution::autoderef_find_method_probe(const Span& sp,
+         // TODO: Pause on Box<_>?
+         DEBUG(deref_count << ": " << ty);
+ 
++        unsigned n_undecided = 0;
+         // Non-referenced
+-        if( this->find_method(sp, traits, ivars, val_ivars, ty, method_name,  cur_access, AutoderefBorrow::None, possibilities, defer_fuzzy_impls, out_skipped_unstable) )
++        if( this->find_method(sp, traits, ivars, val_ivars, ty, method_name,  cur_access, AutoderefBorrow::None, possibilities, defer_fuzzy_impls, out_skipped_unstable, &n_undecided) )
+         {
+             DEBUG("FOUND *{" << deref_count << "}, fcn_path = " << possibilities.back().second);
+         }
+ 
+         // Auto-ref
+         auto borrow_ty = ::HIR::TypeRef::new_borrow(::HIR::BorrowType::Shared, ty.clone());
+-        if( this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Shared, possibilities, defer_fuzzy_impls, out_skipped_unstable) )
++        if( this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Shared, possibilities, defer_fuzzy_impls, out_skipped_unstable, &n_undecided) )
+         {
+             DEBUG("FOUND & *{" << deref_count << "}, fcn_path = " << possibilities.back().second);
+         }
+         borrow_ty.get_unique().as_Borrow().type = ::HIR::BorrowType::Unique;
+-        if( cur_access >= MethodAccess::Unique && this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Unique, possibilities, defer_fuzzy_impls, out_skipped_unstable) )
++        if( cur_access >= MethodAccess::Unique && this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Unique, possibilities, defer_fuzzy_impls, out_skipped_unstable, &n_undecided) )
+         {
+             DEBUG("FOUND &mut *{" << deref_count << "}, fcn_path = " << possibilities.back().second);
+         }
+         borrow_ty.get_unique().as_Borrow().type = ::HIR::BorrowType::Owned;
+-        if( cur_access >= MethodAccess::Move && this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Owned, possibilities, defer_fuzzy_impls, out_skipped_unstable) )
++        if( cur_access >= MethodAccess::Move && this->find_method(sp, traits, ivars, val_ivars, borrow_ty, method_name,  MethodAccess::Move, AutoderefBorrow::Owned, possibilities, defer_fuzzy_impls, out_skipped_unstable, &n_undecided) )
+         {
+             DEBUG("FOUND &move *{" << deref_count << "}, fcn_path = " << possibilities.back().second);
+         }
+         if( !possibilities.empty() )
+         {
+             DEBUG("FOUND " << possibilities.size() << " options: " << possibilities);
++            // rustc probes with the receiver's type parameters known (it checks in order) and passes over an inherent
++            // method whose impl's `where` clauses fail, for a trait's or one further down the deref chain. With those
++            // parameters still ivars the clauses aren't decided: wait when there is such another candidate.
++            if( defer_fuzzy_impls && n_undecided > 0 )
++            {
++                bool has_other = possibilities.size() > n_undecided;
++                if( !has_other )
++                {
++                    ::HIR::TypeRef  tmp_next;
++                    const auto* next_ty = this->type_is_owned_box(sp, ty);
++                    bool deref_ambiguous = false;
++                    if( !next_ty ) {
++                        next_ty = this->autoderef(sp, ty,  tmp_next, &deref_ambiguous);
++                    }
++                    if( next_ty ) {
++                        ::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>> deeper;
++                        auto rv = this->autoderef_find_method_probe(sp, traits, ivars, val_ivars, *next_ty, method_name, deeper, false, nullptr, nullptr);
++                        has_other = (rv == ~0u || !deeper.empty());
++                    }
++                    else {
++                        has_other = deref_ambiguous;
++                    }
++                }
++                if( has_other )
++                {
++                    DEBUG("Inherent method's impl bounds wait on receiver ivars and another candidate exists, deferring");
++                    if( out_deferred_on_fuzzy ) {
++                        *out_deferred_on_fuzzy = true;
++                    }
++                    return ~0u;
++                }
++            }
+             return deref_count;
+         }
+ 
+@@ -5578,7 +5611,8 @@ bool TraitResolution::find_method(const Span& sp,
+     const HIR::t_trait_list& traits, const ::std::vector<unsigned>& ivars, const ::std::vector<unsigned>& val_ivars, const ::HIR::TypeRef& ty, const RcString& method_name, MethodAccess access,
+     AutoderefBorrow borrow_type, /* Out -> */::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>>& possibilities,
+     bool defer_fuzzy_impls,
+-    /* Out -> */bool* out_skipped_unstable
++    /* Out -> */bool* out_skipped_unstable,
++    /* Out -> */unsigned* out_n_undecided_inherent
+     ) const
+ {
+     bool rv = false;
+@@ -5654,6 +5688,29 @@ bool TraitResolution::find_method(const Span& sp,
+         auto cmp = ftic_check_params(sp, ::HIR::SimplePath(), nullptr, self_ty, impl.m_params, {}, impl.m_type, impl_params);
+         if( cmp != HIR::Compare::Unequal && !skip_unstable(impl.m_methods.at(method_name).data) )
+         {
++            // A `where` clause naming an impl parameter that is still an ivar in the receiver: not known to hold
++            if( cmp == ::HIR::Compare::Fuzzy && out_n_undecided_inherent )
++            {
++                auto param_undecided = [&](const ::HIR::TypeRef& t)->bool {
++                    const auto* g = t.data().opt_Generic();
++                    return g && g->group() == 0 && g->idx() < impl_params.m_types.size()
++                        && type_contains_unbounded_ivars(m_ivars, impl_params.m_types[g->idx()]);
++                    };
++                for(const auto& bound : impl.m_params.m_bounds)
++                {
++                    const auto* be = bound.opt_TraitBound();
++                    if( !be )
++                        continue ;
++                    bool undecided = visit_ty_with(be->type, param_undecided);
++                    for(const auto& t : be->trait.m_path.m_params.m_types)
++                        undecided = undecided || visit_ty_with(t, param_undecided);
++                    if( undecided ) {
++                        DEBUG("Bound " << be->type << " : " << be->trait << " waits on receiver ivars");
++                        *out_n_undecided_inherent += 1;
++                        break;
++                    }
++                }
++            }
+             DEBUG("Found `impl" << impl.m_params.fmt_args() << " " << impl.m_type << "` fn " << method_name/* << " - " << top_ty*/);
+             possibilities.push_back(::std::make_pair( borrow_type, ::HIR::Path(self_ty.clone(), method_name, {}) ));
+             DEBUG("++ " << possibilities.back());
+diff --git a/src/hir_typeck/helpers.hpp b/src/hir_typeck/helpers.hpp
+index b97e7965..c0f3d27a 100644
+--- a/src/hir_typeck/helpers.hpp
++++ b/src/hir_typeck/helpers.hpp
+@@ -334,11 +334,14 @@ public:
+     };
+     friend ::std::ostream& operator<<(::std::ostream& os, const AllowedReceivers& x);
+     /// - `out_skipped_unstable` (if set): skip the methods of an unstable feature the crate hasn't enabled, and record that one was
++    /// - `out_n_undecided_inherent` (if set): counts the inherent methods added whose impl has a `where` clause that
++    ///   ivars inside the receiver leave undecided
+     bool find_method(const Span& sp,
+             const HIR::t_trait_list& traits, const ::std::vector<unsigned>& ivars, const ::std::vector<unsigned>& val_ivars, const ::HIR::TypeRef& ty, const RcString& method_name, MethodAccess access,
+             AutoderefBorrow borrow_type, /* Out -> */::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>>& possibilities,
+             bool defer_fuzzy_impls = false,
+-            /* Out -> */bool* out_skipped_unstable = nullptr
++            /* Out -> */bool* out_skipped_unstable = nullptr,
++            /* Out -> */unsigned* out_n_undecided_inherent = nullptr
+             ) const;
+ 
+     typedef ::std::function<bool(const ::HIR::Function&)>  t_cb_method_filter;
+diff --git a/src/version.cpp b/src/version.cpp
+index 9aa4e0b1..40ae7020 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  493
++#define VERSION_SERIES  494
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    0
+ 

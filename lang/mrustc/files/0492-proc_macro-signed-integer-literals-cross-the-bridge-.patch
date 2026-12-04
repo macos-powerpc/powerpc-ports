@@ -1,0 +1,158 @@
+From 6e121724c3d814eac68dff432c0e4bb6be07af9c Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 2 Dec 2026 20:51:30 +0000
+Subject: [PATCH] proc_macro: signed integer literals cross the bridge with
+ their value
+
+hypothesis 6.170.15 (py314-hypothesis, pyo3 0.30.1)
+rust/src/internal/floats.rs:
+
+    #[pyo3::pymodule]
+    pub(crate) mod floats {
+        ..
+        #[pyfunction]
+        fn width_smallest_normals(width: u32) -> f64 {
+            match width {
+                16 => 2f64.powi(-(2i32.pow(5 - 1) - 2)),
+
+    floats.rs:108-109 BUG: src/expand/proc_macro.cpp:3135: TODO: realGetToken_ - Negative literal from proc macro, what?
+
+libproc_macro reads and writes a signed-suffixed integer (`2i32`, token
+class 8) zig-zag encoded. The compiler sent the value plain and decoded
+the reply as zig-zag. So an even one came back halved, silently (`2i32` ->
+`1i32`), and an odd one as a negative number, which the reader refused: here
+`2i32` was `1i32` after `#[pymodule]` and -1 after `#[pyfunction]`. Unsuffixed
+and unsigned literals have a class of their own and were not affected.
+
+- The compiler sends a signed literal zig-zag encoded (a token holds
+  the magnitude, a `-` before it is a token of its own).
+- A negative literal in a macro's output (`Literal::i32_suffixed(-5)`, quote's
+  `ToTokens` for the signed integers; a float below zero) becomes `-` and
+  the literal, as rustc hands one to its parser; it was the TODO for integers.
+- libproc_macro's `put_i128v` wrote `(v + 1) << 1 | 1` for a negative `v`,
+  right for -1 only; with the reader fixed the compiler would have read any
+  other negative number as garbage. Both directions use `!v` now.
+
+Assisted-by: Claude Fable 5.2
+---
+
+diff --git a/lib/libproc_macro/src/protocol.rs b/lib/libproc_macro/src/protocol.rs
+index 253d5f98..9bcccceb 100644
+--- a/lib/libproc_macro/src/protocol.rs
++++ b/lib/libproc_macro/src/protocol.rs
+@@ -146,7 +146,7 @@ impl<R: ::std::io::Read> Reader<R>
+         let raw_rv = self.get_u128v();
+         // Zig-zag encoding (0 = 0, 1 = -1, 2 = 1, ...)
+         if raw_rv & 1 != 0 {
+-            -( (raw_rv >> 1) as i128 + 1 )
++            !( (raw_rv >> 1) as i128 )
+         }
+         else {
+             (raw_rv >> 1) as i128
+@@ -254,7 +254,7 @@ impl<T: ::std::io::Write> Writer<T>
+     }
+     fn put_i128v(&mut self, v: i128) {
+         if v < 0 {
+-            self.put_u128v( (((v + 1) as u128) << 1) | 1 );
++            self.put_u128v( (((!v) as u128) << 1) | 1 );
+         }
+         else {
+             self.put_u128v( (v as u128) << 1 );
+diff --git a/src/expand/proc_macro.cpp b/src/expand/proc_macro.cpp
+index 69c50ea4..b6f23b1f 100644
+--- a/src/expand/proc_macro.cpp
++++ b/src/expand/proc_macro.cpp
+@@ -19,6 +19,7 @@
+ #include <unordered_set>
+ #include <set>
+ #include <map>
++#include <cmath>
+ #ifdef _WIN32
+ # define NOMINMAX
+ # define NOGDI  // Don't include GDI functions (defines some macros that collide with mrustc ones)
+@@ -302,6 +303,9 @@ struct ProcMacroInv:
+     } handles;
+     bool    m_eof_hit = false;
+     int     m_pending_class = -1;   // Class byte read while looking for a literal suffix
++    bool    m_literal_negative = false; // The literal just read is negative (its token holds the magnitude)
++    bool    m_have_negated_literal = false;
++    Token   m_negated_literal;  // The literal that follows the `-` just returned
+     ::std::string   m_executable;   // Key of the pool of server-mode children (POSIX, see `release_child`)
+ 
+ public:
+@@ -424,6 +428,10 @@ public:
+             ;
+             this->send_u8(static_cast<uint8_t>(TokenClass::SignedInt));
+             this->send_u8(size);
++            // libproc_macro reads a signed literal zig-zag encoded (a token holds the magnitude: never negative)
++            if( (v >> 127u) != U128(0) )
++                TODO(m_parent_span, "Signed literal of magnitude 2^127 or more to a proc macro - " << v);
++            v = v << 1u;
+             break;
+         default:
+             BUG(m_parent_span, "Unknown integer type");
+@@ -2997,6 +3005,12 @@ Token ProcMacroInv::realGetToken() {
+         DEBUG("ProcMacroInv: " << rv << " ($crate)");
+         return rv;
+     }
++    if( m_have_negated_literal ) {
++        m_have_negated_literal = false;
++        auto rv = mv$(m_negated_literal);
++        DEBUG("ProcMacroInv: " << rv << " (negated)");
++        return rv;
++    }
+     auto rv = this->realGetToken_();
+     // A literal may be followed by its suffix (the stream always ends with an end marker, so there is a next byte)
+     if( rv == TOK_STRING || rv == TOK_BYTESTRING || rv == TOK_CSTRING || rv == TOK_INTEGER || rv == TOK_FLOAT ) {
+@@ -3008,6 +3022,14 @@ Token ProcMacroInv::realGetToken() {
+             m_pending_class = v;
+         }
+     }
++    // A negative literal (`Literal::i32_suffixed(-1)`, syn's `Lit` for `-1`) is `-` and the literal, as rustc hands
++    // one over: a literal token is never negative
++    if( m_literal_negative ) {
++        m_literal_negative = false;
++        m_negated_literal = mv$(rv);
++        m_have_negated_literal = true;
++        rv = Token(TOK_DASH);
++    }
+     DEBUG("ProcMacroInv: " << rv);
+     return rv;
+ }
+@@ -3130,9 +3152,10 @@ Token ProcMacroInv::realGetToken_() {
+         default:    BUG(this->m_parent_span, "Invalid integer size from child process");
+         }
+         auto val = this->recv_v128u_u128();
++        // Zig-zag: an odd value is -(n/2 + 1)
+         if(val.truncate_u64() & 1) {
+-            val = ~(val >> 1) + 1;  // Negative (Is this even possible?)
+-            TODO(this->m_parent_span, "Negative literal from proc macro, what?");
++            val = (val >> 1) + 1;
++            m_literal_negative = true;
+         }
+         else {
+             val = (val >> 1);
+@@ -3150,6 +3173,10 @@ Token ProcMacroInv::realGetToken_() {
+         }
+         double val;
+         this->recv_bytes_raw(&val, sizeof(val));
++        if( ::std::signbit(val) ) {
++            val = -val;
++            m_literal_negative = true;
++        }
+         return Token::make_float(val, ty);
+         }
+     //case TokenClass::Fragment:
+diff --git a/src/version.cpp b/src/version.cpp
+index e1265503..58f20d97 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  491
++#define VERSION_SERIES  492
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    0
+ 

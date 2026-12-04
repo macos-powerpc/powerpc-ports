@@ -1,0 +1,216 @@
+From 5ee5c8f97e6a835c05dae2e097504ad1d4718a99 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Mon, 30 Nov 2026 20:48:20 +0000
+Subject: [PATCH] hir_expand: a place read through a shared reference is
+ captured as that reference
+
+pyo3 0.30.1 (py-pydantic_core 2.50.5), edition 2024:
+
+    src/err/err_state.rs:126:12 error:0: Cannot find an impl of
+      ::pyo3::marker::Ungil for ::pyo3::closure#I_make_normalized_10<'M0,'M0,>
+
+err_state.rs `PyErrState::make_normalized(&self, py)`:
+
+    py.detach(|| {
+        self.normalized.call_once(|| {
+            *self.normalizing_thread.lock() = Some(thread::current().id());
+            let state = unsafe { (*self.inner.get()).take().expect(..) };
+            ..
+        })
+    });
+
+`detach` wants `F: Ungil`, and without pyo3's `nightly` feature `Ungil` is
+`unsafe impl<T: Send> Ungil for T {}`. `PyErrState` has `inner:
+UnsafeCell<Option<PyErrStateInner>>` and `unsafe impl Sync for PyErrState {}`.
+
+Since edition 2021 a closure captures the places it uses (RFC 2229), and
+mrustc gave this closure one borrow per field: `&Once`, `&Mutex<..>` and
+`&UnsafeCell<..>`. The last one isn't `Send`, so the closure wasn't. rustc
+doesn't keep a path that goes through a shared reference: the fields behind
+it can only be read, so `truncate_capture_for_optimization` cuts the place at
+its rightmost deref when that deref is of a `&T`, and the closure holds
+a reborrow of the reference (`&PyErrState`, `Send` through the `Sync` impl).
+Editions before 2021 capture the variable `self` and were fine.
+
+annotate_value_usage.cpp applies the cut where a use is recorded
+(`truncate_capture_at_shared_deref`, closures and coroutines alike, so async
+blocks follow): a path `(*var).f..` read through a `var: &T` becomes `var`,
+which the existing shared-borrow rule then captures by copy. The rule is
+about the RIGHTMOST deref, so the path stays when the place is dereferenced
+again:
+
+- a `&mut T` / `Box<T>` field read through (`self.m.x`): the enclosing deref
+  node says so (`m_field_chain_derefed`); rustc captures the place behind it.
+- a `&T` field: its uses are reborrows (an explicit deref, or the `&*` rustc
+  puts on a by-value reference receiver), so its type alone decides and the
+  capture stays the copy of that reference, i.e. rustc's capture of the
+  referent. The one use that isn't a reborrow, copying the reference out
+  (`|| self.r`), is captured as `&T` field copy here and as `&Self` by rustc.
+- a raw pointer field (`*self.ptr`) is not a place to capture through for
+  rustc either: the reference to the struct is captured.
+
+An inner closure's or coroutine's captures already went through the rule, so
+they keep their paths when applied to the enclosing one.
+
+This also ends a leniency: a closure reading a `Sync` field of a struct that
+isn't `Sync` through `&self` was `Send` here and is not for rustc.
+
+Assisted-by: Claude Fable 5.2
+---
+
+diff --git a/src/hir_expand/annotate_value_usage.cpp b/src/hir_expand/annotate_value_usage.cpp
+index ba443113..ff1a86f1 100644
+--- a/src/hir_expand/annotate_value_usage.cpp
++++ b/src/hir_expand/annotate_value_usage.cpp
+@@ -84,6 +84,8 @@ namespace {
+         ::std::vector< Scope> m_closure_stack;
+         /// Disable the capture logic in `ExprNode_Variable` (as the variable was captured using a field access)
+         bool    m_ignore_variable_capture;
++        /// The field node about to be visited is the operand of a builtin deref (see `truncate_capture_at_shared_deref`)
++        bool    m_field_chain_derefed;
+         /// Values moved where the reborrow pass inserts no `&mut *` (see `add_unreborrowed_values`)
+         ::std::vector<const ::HIR::ExprNode*>   m_unreborrowed_values;
+ 
+@@ -123,6 +125,7 @@ namespace {
+             m_resolve(resolve)
+             , m_variable_types(variable_types)
+             , m_ignore_variable_capture(false)
++            , m_field_chain_derefed(false)
+         {}
+ 
+         void visit_root(::HIR::ExprPtr& root_ptr)
+@@ -500,6 +503,9 @@ namespace {
+         }
+         void visit(::HIR::ExprNode_Deref& node) override
+         {
++            const auto& val_ty = node.m_value->m_res_type;
++            m_field_chain_derefed = dynamic_cast<::HIR::ExprNode_Field*>(node.m_value.get())
++                && (val_ty.data().is_Borrow() || m_resolve.is_type_owned_box(val_ty));
+             if( this->get_usage() == ::HIR::ValueUsage::Move && m_resolve.type_is_copy(node.span(), node.m_res_type) ) {
+                 auto _ = push_usage( ::HIR::ValueUsage::Borrow );
+                 this->visit_node_ptr(node.m_value);
+@@ -533,6 +539,9 @@ namespace {
+         {
+             bool is_copy = m_resolve.type_is_copy(node.span(), node.m_res_type);
+             DEBUG("ty = " << node.m_res_type << ", is_copy=" << is_copy);
++            // The place is dereferenced again: by the enclosing node, or it's a shared reference (used through a reborrow)
++            bool derefed = m_field_chain_derefed || is_shared_ref(node.m_res_type);
++            m_field_chain_derefed = false;
+ 
+             bool saved_ignore_variable_capure = m_ignore_variable_capture;
+             // Rust 2021 - Closures (and I assume generators) capture fields separately
+@@ -558,7 +567,7 @@ namespace {
+                     if( auto* inner_var = dynamic_cast<::HIR::ExprNode_Variable*>(inner) ) {
+                         std::reverse(fields.begin(), fields.end());
+ 
+-                        mark_used_variable(node.span(), inner_var->m_slot, fields, this->get_usage(), !is_unreborrowed_value(node));
++                        mark_used_variable(node.span(), inner_var->m_slot, fields, this->get_usage(), !is_unreborrowed_value(node), derefed);
+ 
+                         m_ignore_variable_capture = true;
+                     }
+@@ -902,7 +911,7 @@ namespace {
+                 DEBUG("> Apply to parent");
+                 for(const auto& v : scope.captured_vars)
+                 {
+-                    mark_used_variable(node.span(), v.root_slot, v.fields, v.usage);
++                    mark_used_variable(node.span(), v.root_slot, v.fields, v.usage, true, true);
+                 }
+             }
+ 
+@@ -1241,6 +1250,22 @@ namespace {
+             }
+             return usage;
+         }
++        static bool is_shared_ref(const ::HIR::TypeRef& ty)
++        {
++            return ty.data().is_Borrow() && ty.data().as_Borrow().type == ::HIR::BorrowType::Shared;
++        }
++        /// A place read through a shared reference is captured as that reference: the cut at the rightmost deref of
++        /// rustc's `truncate_capture_for_optimization`. When the place is dereferenced again (`derefed`), that deref
++        /// is the rightmost one and the path stays.
++        void truncate_capture_at_shared_deref(unsigned slot, std::vector<RcString>& fields, ::HIR::ValueUsage usage, bool derefed) const
++        {
++            if( derefed || usage != ::HIR::ValueUsage::Borrow || fields.empty() || fields[0] != "" )
++                return ;
++            if( !is_shared_ref(m_variable_types.at(slot)) )
++                return ;
++            DEBUG("Truncate capture " << slot << " [" << fields << "] to the shared reference");
++            fields.clear();
++        }
+         /// Record a captured place in a sorted capture list: a path below an existing capture folds into it, a path
+         /// above existing ones replaces them (the closure rule, shared with coroutines)
+         static void merge_capture(const Span& sp, std::vector<HIR::ExprNode_Closure::AvuCache::Capture>& captured_vars, HIR::ExprNode_Closure::AvuCache::Capture new_ent)
+@@ -1366,7 +1391,7 @@ namespace {
+                 remerge_captures(sp, captures);
+             }
+         }
+-        void mark_used_variable_closure(const Span& sp, ClosureScope& closure_rec, unsigned slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed)
++        void mark_used_variable_closure(const Span& sp, ClosureScope& closure_rec, unsigned slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed, bool derefed)
+         {
+             DEBUG("(" << slot << ", [" << fields << "], usage=" << usage << ")");
+             const auto& closure_defs = closure_rec.local_vars;
+@@ -1377,6 +1402,7 @@ namespace {
+                 return ;
+             }
+             usage = get_real_usage(sp, slot, fields, usage, reborrowed);
++            truncate_capture_at_shared_deref(slot, fields, usage, derefed);
+ 
+             HIR::ExprNode_Closure::AvuCache::Capture    new_ent;
+             new_ent.root_slot = slot;
+@@ -1412,11 +1438,12 @@ namespace {
+             }
+             DEBUG("Captured " << slot << " - " << m_variable_types.at(slot) << " :: " << cap_type_name);
+         }
+-        void mark_used_variable_generator(const Span& sp, CoroutineScope& scope, unsigned int slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed)
++        void mark_used_variable_generator(const Span& sp, CoroutineScope& scope, unsigned int slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed, bool derefed)
+         {
+             auto& e = scope.used_variables[slot];
+             e.last_used_stack = scope.yield_stack;
+             usage = get_real_usage(sp, slot, fields, usage, reborrowed);
++            truncate_capture_at_shared_deref(slot, fields, usage, derefed);
+             e.usage = std::max(e.usage, usage);
+             DEBUG("Used #" << slot << " [" << fields << "] :: stack=[" << e.last_used_stack << "]");
+             HIR::ExprNode_Closure::AvuCache::Capture    new_ent;
+@@ -1425,17 +1452,17 @@ namespace {
+             new_ent.usage = usage;
+             merge_capture(sp, e.captures, std::move(new_ent));
+         }
+-        void mark_used_variable(const Span& sp, unsigned int slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed=true)
++        void mark_used_variable(const Span& sp, unsigned int slot, std::vector<RcString> fields, ::HIR::ValueUsage usage, bool reborrowed=true, bool derefed=false)
+         {
+             assert(m_closure_stack.size() > 0);
+             auto& ent = m_closure_stack.back();
+             TU_MATCH_HDRA( (ent), {)
+             TU_ARMA(None, e) throw "";
+             TU_ARMA(Closure, e) {
+-                mark_used_variable_closure(sp, e, slot, fields, usage, reborrowed);
++                mark_used_variable_closure(sp, e, slot, fields, usage, reborrowed, derefed);
+                 }
+             TU_ARMA(Coroutine, e) {
+-                mark_used_variable_generator(sp, e, slot, fields, usage, reborrowed);
++                mark_used_variable_generator(sp, e, slot, fields, usage, reborrowed, derefed);
+                 }
+             }
+         }
+@@ -1509,7 +1536,7 @@ namespace {
+                     if(cap.second.defined_stack.empty())
+                     {
+                         for(const auto& c : cap.second.captures) {
+-                            mark_used_variable(sp, c.root_slot, c.fields, c.usage);
++                            mark_used_variable(sp, c.root_slot, c.fields, c.usage, true, true);
+                         }
+                     }
+                 }
+diff --git a/src/version.cpp b/src/version.cpp
+index 24085c03..3f3d9269 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  486
++#define VERSION_SERIES  487
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    0
+ 
