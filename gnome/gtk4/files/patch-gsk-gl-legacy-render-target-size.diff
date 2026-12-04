@@ -1,0 +1,257 @@
+--- gsk/gl/gskglcommandqueue.c
++++ gsk/gl/gskglcommandqueue.c
+@@ -991,6 +991,86 @@
+     }
+ }
+ 
++/* Render targets whose texture the driver refused as a colour attachment
++ * draw into a larger texture; the corner of the requested size is copied
++ * into their own texture when the queue leaves the framebuffer, and at the
++ * end of the execution.
++ */
++typedef struct _GskGLPaddedTarget
++{
++  GdkGLContext *context;
++  guint framebuffer_id;
++  guint attached_texture_id;
++  guint texture_id;
++  int width;
++  int height;
++  int format;
++} GskGLPaddedTarget;
++
++static GArray *padded_targets;
++
++static void
++resolve_padded_target (GskGLCommandQueue *self,
++                       int                framebuffer,
++                       int               *textures,
++                       int               *active)
++{
++  static int has_pbo = -1;
++
++  if (framebuffer <= 0 || padded_targets == NULL)
++    return;
++
++  if (has_pbo == -1)
++    has_pbo = epoxy_is_desktop_gl () &&
++              (epoxy_gl_version () >= 21 || epoxy_has_gl_extension ("GL_ARB_pixel_buffer_object"));
++
++  for (guint i = 0; i < padded_targets->len; i++)
++    {
++      const GskGLPaddedTarget *pt = &g_array_index (padded_targets, GskGLPaddedTarget, i);
++      GLenum type;
++      gsize size;
++
++      if (pt->framebuffer_id != (guint) framebuffer || pt->context != self->context)
++        continue;
++
++      if (*active != 0)
++        {
++          glActiveTexture (GL_TEXTURE0);
++          *active = 0;
++        }
++      glBindTexture (GL_TEXTURE_2D, pt->texture_id);
++      textures[0] = -1;
++
++      /* glCopyTexSubImage2D into such a texture does nothing on the same
++       * driver, so the pixels go through a buffer.
++       */
++      type = pt->format == GL_RGBA32F ? GL_FLOAT : pt->format == GL_RGBA16F ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
++      size = (gsize) pt->width * pt->height * (type == GL_FLOAT ? 16 : type == GL_HALF_FLOAT ? 8 : 4);
++      if (has_pbo)
++        {
++          GLuint pbo;
++
++          glGenBuffers (1, &pbo);
++          glBindBuffer (GL_PIXEL_PACK_BUFFER, pbo);
++          glBufferData (GL_PIXEL_PACK_BUFFER, size, NULL, GL_STREAM_COPY);
++          glReadPixels (0, 0, pt->width, pt->height, GL_RGBA, type, NULL);
++          glBindBuffer (GL_PIXEL_PACK_BUFFER, 0);
++          glBindBuffer (GL_PIXEL_UNPACK_BUFFER, pbo);
++          glTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, pt->width, pt->height, GL_RGBA, type, NULL);
++          glBindBuffer (GL_PIXEL_UNPACK_BUFFER, 0);
++          glDeleteBuffers (1, &pbo);
++        }
++      else
++        {
++          guchar *pixels = g_malloc (size);
++
++          glReadPixels (0, 0, pt->width, pt->height, GL_RGBA, type, pixels);
++          glTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, pt->width, pt->height, GL_RGBA, type, pixels);
++          g_free (pixels);
++        }
++    }
++}
++
+ static inline gboolean
+ apply_framebuffer (int   *framebuffer,
+                    guint  new_framebuffer)
+@@ -1250,6 +1330,8 @@
+       switch (batch->any.kind)
+         {
+         case GSK_GL_COMMAND_KIND_CLEAR:
++          if ((int) batch->clear.framebuffer != framebuffer)
++            resolve_padded_target (self, framebuffer, textures, &active);
+           if (apply_framebuffer (&framebuffer, batch->clear.framebuffer))
+             {
+               apply_scissor (&scissor_state, framebuffer, &scissor_test, has_scissor, default_framebuffer);
+@@ -1274,6 +1356,8 @@
+               n_programs++;
+             }
+ 
++          if ((int) batch->draw.framebuffer != framebuffer)
++            resolve_padded_target (self, framebuffer, textures, &active);
+           if (apply_framebuffer (&framebuffer, batch->draw.framebuffer))
+             {
+               apply_scissor (&scissor_state, framebuffer, &scissor_test, has_scissor, default_framebuffer);
+@@ -1400,6 +1484,8 @@
+       next_batch_index = batch->any.next_batch_index;
+     }
+ 
++  resolve_padded_target (self, framebuffer, textures, &active);
++
+   glDeleteBuffers (1, &vbo_id);
+   if (gdk_gl_context_has_vertex_arrays (self->context))
+     glDeleteVertexArrays (1, &vao_id);
+@@ -1515,7 +1601,63 @@
+ 
+   glBindFramebuffer (GL_FRAMEBUFFER, fbo_id);
+   glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_id, 0);
+-  g_assert_cmphex (glCheckFramebufferStatus (GL_FRAMEBUFFER), ==, GL_FRAMEBUFFER_COMPLETE);
++
++  if G_UNLIKELY (glCheckFramebufferStatus (GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
++    {
++      /* NVIDIA's driver for Mac OS X 10.5 refuses power-of-two sizes whose
++       * rows are shorter than 64 bytes: draw into a wider texture.
++       */
++      static const int min_sizes[][2] = { { 16, 1 }, { 16, 16 }, { 64, 64 } };
++      static gboolean warned;
++      int last_width = width, last_height = height;
++      GLenum status;
++
++      for (guint i = 0; i < G_N_ELEMENTS (min_sizes); i++)
++        {
++          int padded_width = MAX (width, min_sizes[i][0]);
++          int padded_height = MAX (height, min_sizes[i][1]);
++          GskGLPaddedTarget pt;
++          int attached_id;
++
++          if (padded_width == last_width && padded_height == last_height)
++            continue;
++          last_width = padded_width;
++          last_height = padded_height;
++
++          attached_id = gsk_gl_command_queue_create_texture (self, padded_width, padded_height, format);
++          if (attached_id == -1)
++            break;
++
++          glBindFramebuffer (GL_FRAMEBUFFER, fbo_id);
++          glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, attached_id, 0);
++          if (glCheckFramebufferStatus (GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
++            {
++              if (padded_targets == NULL)
++                padded_targets = g_array_new (FALSE, FALSE, sizeof (GskGLPaddedTarget));
++              pt.context = gdk_gl_context_get_current ();
++              pt.framebuffer_id = fbo_id;
++              pt.attached_texture_id = attached_id;
++              pt.texture_id = texture_id;
++              pt.width = width;
++              pt.height = height;
++              pt.format = format;
++              g_array_append_val (padded_targets, pt);
++              break;
++            }
++
++          glFramebufferTexture2D (GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_id, 0);
++          glDeleteTextures (1, (GLuint *) &attached_id);
++        }
++
++      /* If nothing worked, nothing is drawn into this target. */
++      status = glCheckFramebufferStatus (GL_FRAMEBUFFER);
++      if (status != GL_FRAMEBUFFER_COMPLETE && !warned)
++        {
++          g_warning ("No complete framebuffer for a %dx%d render target (0x%x), its content is skipped",
++                     width, height, status);
++          warned = TRUE;
++        }
++    }
+ 
+   *out_fbo_id = fbo_id;
+   *out_texture_id = texture_id;
+@@ -1523,6 +1665,34 @@
+   return TRUE;
+ }
+ 
++void
++gsk_gl_command_queue_release_framebuffers (guint        n_framebuffers,
++                                           const guint *framebuffers)
++{
++  GdkGLContext *context = gdk_gl_context_get_current ();
++
++  if (padded_targets == NULL)
++    return;
++
++  for (guint i = padded_targets->len; i > 0; i--)
++    {
++      const GskGLPaddedTarget *pt = &g_array_index (padded_targets, GskGLPaddedTarget, i - 1);
++
++      if (pt->context != context)
++        continue;
++
++      for (guint j = 0; j < n_framebuffers; j++)
++        {
++          if (framebuffers[j] == pt->framebuffer_id)
++            {
++              glDeleteTextures (1, &pt->attached_texture_id);
++              g_array_remove_index_fast (padded_targets, i - 1);
++              break;
++            }
++        }
++    }
++}
++
+ int
+ gsk_gl_command_queue_create_texture (GskGLCommandQueue *self,
+                                      int                width,
+--- gsk/gl/gskglcommandqueueprivate.h
++++ gsk/gl/gskglcommandqueueprivate.h
+@@ -384,6 +384,8 @@
+                                                                int                   format,
+                                                                guint                *out_fbo_id,
+                                                                guint                *out_texture_id);
++void                gsk_gl_command_queue_release_framebuffers (guint                 n_framebuffers,
++                                                               const guint          *framebuffers);
+ void                gsk_gl_command_queue_delete_program       (GskGLCommandQueue    *self,
+                                                                guint                 program_id);
+ void                gsk_gl_command_queue_clear                (GskGLCommandQueue    *self,
+--- gsk/gl/gskgldriver.c
++++ gsk/gl/gskgldriver.c
+@@ -278,6 +278,8 @@
+   if (self->autorelease_framebuffers != NULL &&
+       self->autorelease_framebuffers->len > 0)
+     {
++      gsk_gl_command_queue_release_framebuffers (self->autorelease_framebuffers->len,
++                                                 (const guint *)(gpointer)self->autorelease_framebuffers->data);
+       glDeleteFramebuffers (self->autorelease_framebuffers->len,
+                             (GLuint *)(gpointer)self->autorelease_framebuffers->data);
+       self->autorelease_framebuffers->len = 0;
+@@ -654,6 +656,8 @@
+   /* Now that we have collected render targets, release all the FBOs */
+   if (self->autorelease_framebuffers->len > 0)
+     {
++      gsk_gl_command_queue_release_framebuffers (self->autorelease_framebuffers->len,
++                                                 (const guint *)(gpointer)self->autorelease_framebuffers->data);
+       glDeleteFramebuffers (self->autorelease_framebuffers->len,
+                             (GLuint *)(gpointer)self->autorelease_framebuffers->data);
+       self->autorelease_framebuffers->len = 0;
+--- gsk/gl/gskglrenderjob.c
++++ gsk/gl/gskglrenderjob.c
+@@ -4571,6 +4571,7 @@
+   gsk_gl_command_queue_execute (job->command_queue, surface_height, 1, NULL, job->default_framebuffer);
+   gdk_gl_context_pop_debug_group (job->command_queue->context);
+ 
++  gsk_gl_command_queue_release_framebuffers (1, &framebuffer_id);
+   glDeleteFramebuffers (1, &framebuffer_id);
+   glDeleteTextures (1, &texture_id);
+ }
