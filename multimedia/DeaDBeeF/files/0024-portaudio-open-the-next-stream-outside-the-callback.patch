@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Sat, 5 Dec 2026 01:40:00 +0000
+Subject: [PATCH] portaudio: open the next stream outside the stream callback
+
+The streamer asks for a new output format from streamer_read, which
+this plugin calls in the stream callback. portaudio_setformat then
+checked the format and opened the next stream on that thread. CoreAudio
+up to Mac OS X 10.6 does not allow that from the IO thread of a running
+stream: Pa_IsFormatSupported and Pa_OpenStream fail with
+paUnanticipatedHostError ("Audio Hardware: Illegal Operation"), the old
+stream completes and nothing plays, with the state left at playing.
+This hit every track whose format differs from the plugin's initial
+one, e.g. any MP3 (float) after start.
+
+Open and start the new stream on a thread of its own when the request
+comes from inside the callback. portaudio_play waits for that thread
+instead of opening a second stream.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ plugins/portaudio/portaudio.c | 50 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 49 insertions(+), 1 deletions(-)
+
+diff --git a/plugins/portaudio/portaudio.c b/plugins/portaudio/portaudio.c
+--- a/plugins/portaudio/portaudio.c
++++ b/plugins/portaudio/portaudio.c
+@@ -29,6 +29,7 @@
+ #endif
+ #include <stdio.h>
+ #include <string.h>
++#include <pthread.h>
+ 
+ #include <deadbeef/deadbeef.h>
+ #include <portaudio.h>
+@@ -103,6 +104,11 @@
+ static struct uData * userData;
+ // requested stream
+ static ddb_waveformat_t requested_fmt;
++// the thread that is inside the stream callback's streamer_read, while in_callback is set
++static pthread_t callback_thread;
++static volatile int in_callback;
++// set while portaudio_restart_thread has a new stream to open
++static volatile int restarting;
+ 
+ #define STREAMS_TO_CLOSE_MAX 15
+ #define LOOP_CLOSE 10
+@@ -246,6 +252,28 @@
+     return 0;
+ }
+ 
++// opens and starts the stream for plugin.fmt after a format change that came from inside the stream callback
++static void
++portaudio_restart_thread (void *context) {
++    PaError err;
++    err = Pa_IsFormatSupported (NULL, &stream_parameters, plugin.fmt.samplerate);
++    if (err != paNoError) {
++        trace ("Unsupported format. %s\n", Pa_GetErrorText(err));
++        // even if it failed -- continue
++    }
++    portaudio_stream_start ();
++    err = Pa_StartStream (stream);
++    if (err != paNoError) {
++        trace ("Failed to start stream. %s\n", Pa_GetErrorText(err));
++        state = DDB_PLAYBACK_STATE_STOPPED;
++    }
++    else {
++        trace ("portaudio_setformat: Started stream.\n");
++        state = DDB_PLAYBACK_STATE_PLAYING;
++    }
++    restarting = 0;
++}
++
+ // since we can't change stream parameters, we have to abort actual stream, set values and start streaming again
+ static int
+ portaudio_setformat (ddb_waveformat_t *fmt) {
+@@ -291,7 +319,20 @@
+     stream_parameters.sampleFormat = pa_GetSampleFormat (plugin.fmt.bps,plugin.fmt.is_float);
+     stream_parameters.suggestedLatency = 0.0;
+     stream_parameters.hostApiSpecificStreamInfo = NULL;
+-    
++
++    // The streamer asks for a format change from streamer_read, that is on the thread of the old stream's
++    // callback. A host API may refuse to open a stream from there (CoreAudio up to Mac OS X 10.6 answers
++    // "Audio Hardware: Illegal Operation" to the format check and to Pa_OpenStream): use a thread of our own.
++    if (in_callback && pthread_equal (pthread_self (), callback_thread)) {
++        if (stream) {
++            stream = 0;
++            restarting = 1;
++            intptr_t tid = deadbeef->thread_start (portaudio_restart_thread, NULL);
++            deadbeef->thread_detach (tid);
++        }
++        return 0;
++    }
++
+     err = Pa_IsFormatSupported (NULL, &stream_parameters, plugin.fmt.samplerate);
+     if (err != paNoError) {
+         trace ("Unsupported format. %s\n", Pa_GetErrorText(err));
+@@ -340,6 +381,10 @@
+ static int
+ portaudio_play (void) {
+     trace ("portaudio_play\n");
++    // a stream is being opened by portaudio_restart_thread: wait for it rather than open a second one
++    for (int i = 0; restarting && i < 2000; i++) {
++        usleep (1000);
++    }
+     if (!stream) {
+         trace ("portaudio_play: opening stream\n");
+         portaudio_stream_start ();
+@@ -549,7 +594,10 @@
+         memset (out, 0, framesPerBuffer * P_UDATA(uData).framesize);
+         return paComplete;
+     }
++    callback_thread = pthread_self ();
++    in_callback = 1;
+     int str_read_ret = deadbeef->streamer_read (out, framesPerBuffer * P_UDATA(uData).framesize);
++    in_callback = 0;
+ 
+     // check for underflow
+     if (str_read_ret < framesPerBuffer * P_UDATA(uData).framesize) {
