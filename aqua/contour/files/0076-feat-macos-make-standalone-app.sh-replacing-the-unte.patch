@@ -1,0 +1,464 @@
+From 9711bed37e5fd616843d4f610dd4cebded45dd80 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 16:48:54 +0000
+Subject: [PATCH 76/82] feat(macos): make-standalone-app.sh, replacing the
+ untested fixup_bundle option
+
+CONTOUR_MACOS_BUNDLE_STANDALONE ran CMake's fixup_bundle at install time;
+it was never exercised (the Portfile only builds the lite bundle), and
+running inside MacPorts' destroot makes each attempt a full port round
+trip. packaging/make-standalone-app.sh instead post-processes an already
+built Contour.app on the build machine, in seconds:
+
+- copies every non-system library the executable needs, recursively, into
+  Contents/Frameworks and rewrites install names and references to
+  @executable_path/../Frameworks/...;
+- refuses @rpath/@loader_path references and library-name clashes instead
+  of guessing;
+- re-signs ad hoc only binaries that were signed before (none on PPC);
+- fails if anything in the bundle still references a library outside it;
+- lists compiled-in paths under the source prefix (config, locale
+  directories), leaving out source/header __FILE__ paths;
+- builds Contour-<version>-<arch>.dmg with hdiutil unless --no-dmg.
+
+One C++ runtime: on 10.6 the ApplicationServices frameworks link
+/usr/lib/libstdc++.6.dylib while the app links GCC's, and dyld coalesces
+weak symbols (template instantiations) across both, so objects built by
+one runtime are torn down by the other. Measured on a 10.6.8 G5: the
+render test driver dies with SIGBUS in ~basic_ofstream -> fclose inside
+the system libstdc++, and every app start prints ~15 "pointer being freed
+was not allocated"; with DYLD_LIBRARY_PATH at GCC's runtime directory
+both are gone. That is why the MacPorts wrapper sets
+DYLD_LIBRARY_PATH=${prefix}/lib/libgcc. The script therefore keeps
+a bundled GCC runtime in Contents/Frameworks/libgcc/ and installs
+Contents/MacOS/contour-launcher as CFBundleExecutable: it saves the
+incoming DYLD_LIBRARY_PATH in CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH,
+prepends that directory, and execs the real binary. TerminalSession gives
+the shell the saved value back, so programs run in the terminal do not
+pick up the bundle's libstdc++ by name.
+
+Tools used all ship with 10.6 (otool, install_name_tool, ditto,
+PlistBuddy, lipo, hdiutil); the script is bash-3.2 clean. On a 10.6.8 G5
+with a -ssh -cairo build: 18 libraries, 16 MB, dyld loads one libstdc++
+(the bundled one) and nothing from /opt/local, no malloc errors.
+
+The STANDALONE option and its INSTALL_RPATH go; CONTOUR_MACOS_BUNDLE is
+unchanged. See docs/macos-standalone-bundle.md.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |   4 +-
+ docs/macos-render-tests.md                    |   5 +
+ docs/macos-standalone-bundle.md               |  79 +++++++
+ src/contour_macos/CMakeLists.txt              |  31 +--
+ src/contour_macos/TerminalSession.cpp         |   8 +
+ .../packaging/make-standalone-app.sh          | 206 ++++++++++++++++++
+ 6 files changed, 303 insertions(+), 30 deletions(-)
+ create mode 100644 docs/macos-standalone-bundle.md
+ create mode 100755 src/contour_macos/packaging/make-standalone-app.sh
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 2ad7e62ba..c68a39b6a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -149,8 +149,7 @@ option(CONTOUR_TESTING_CORE_CPP "Builds the unit tests of the vendored core-cpp
+ option(CONTOUR_VERIFY_STATE "Enables expensive internal terminal-state invariant checks (Grid/Terminal verifyState) [default: ${MAINTAINER_MODE}]" ${MAINTAINER_MODE})
+ option(CONTOUR_FRONTEND_GUI "Enables the Qt6 GUI frontend." ON)
+ option(CONTOUR_FRONTEND_MACOS "Enables the native AppKit/CoreGraphics macOS frontend (no Qt)." OFF)
+-option(CONTOUR_MACOS_BUNDLE "Build Contour.app (dock icon + Finder launch; runtime deps via MacPorts) [default: OFF]. Enable CONTOUR_MACOS_BUNDLE_STANDALONE to also bundle non-system dylibs for MacPorts-independent distribution." OFF)
+-option(CONTOUR_MACOS_BUNDLE_STANDALONE "Bundle non-system dylibs into Contour.app for MacPorts-independent distribution (implies CONTOUR_MACOS_BUNDLE) [default: OFF]." OFF)
++option(CONTOUR_MACOS_BUNDLE "Build Contour.app (dock icon + Finder launch; runtime deps via MacPorts; see src/contour_macos/packaging/make-standalone-app.sh for a self-contained copy) [default: OFF]." OFF)
+ option(CONTOUR_COVERAGE "Builds with codecov [default: OFF]" OFF)
+ option(CONTOUR_SANITIZE "Builds with Address sanitizer enabled [default: OFF]" "OFF")
+ option(CONTOUR_STACKTRACE_ADDR2LINE "Uses addr2line to pretty-print SEGV stacktrace." ${ADDR2LINE_DEFAULT})
+@@ -360,7 +359,6 @@ macro(ContourConfigurationSummary)
+                 message(STATUS "  Frontend ObjC++ compiler:                         default OBJCXX (-std=${CONTOUR_MACOS_OBJCXX_STD})  [WARNING: modern GCC miscompiles this; set CONTOUR_MACOS_OBJCXX_COMPILER=/usr/bin/g++-4.2]")
+             endif()
+             message(STATUS "  Build Contour.app (dock icon):                     ${CONTOUR_MACOS_BUNDLE}")
+-            message(STATUS "  Bundle non-system dylibs (standalone .app):       ${CONTOUR_MACOS_BUNDLE_STANDALONE}")
+         endif()
+     endif()
+     message(STATUS "Build contour using mimalloc:                       ${CONTOUR_BUILD_WITH_MIMALLOC}")
+diff --git a/docs/macos-render-tests.md b/docs/macos-render-tests.md
+index cbea10e8a..6a2b5def3 100644
+--- a/docs/macos-render-tests.md
++++ b/docs/macos-render-tests.md
+@@ -54,6 +54,11 @@ job.
+ 
+ ## Running over ssh
+ 
++With a GCC-built engine on 10.6 run it with `DYLD_LIBRARY_PATH=/opt/local/lib/libgcc` (the MacPorts
++GCC runtime directory), for the reason given in `macos-standalone-bundle.md` ("One C++ runtime"):
++without it the system frameworks' `libstdc++` is loaded alongside GCC's and the driver crashes in
++`~basic_ofstream`.
++
+ The CPU path needs no window server. Both `--gl` and `--gl-software` do: on 10.6
+ `CGLChoosePixelFormat` fails from a plain ssh session even for Apple's software renderer. Run inside
+ the console user's session (`sudo launchctl bsexec <loginwindow pid> sudo -u USER …`). A GL failure
+diff --git a/docs/macos-standalone-bundle.md b/docs/macos-standalone-bundle.md
+new file mode 100644
+index 000000000..4684465b0
+--- /dev/null
++++ b/docs/macos-standalone-bundle.md
+@@ -0,0 +1,79 @@
++# Self-contained Contour.app
++
++`src/contour_macos/packaging/make-standalone-app.sh` turns a built `Contour.app` (the MacPorts `+app`
++build, or `CONTOUR_MACOS_BUNDLE=ON`) into a copy that runs without MacPorts, and packs it into a disk
++image:
++
++```sh
++make-standalone-app.sh [--no-dmg] path/to/Contour.app OUTPUT_DIR
++# -> OUTPUT_DIR/Contour.app
++# -> OUTPUT_DIR/Contour-<version>-<arch>.dmg   (Contour.app + an /Applications link)
++```
++
++The input app is only read. It runs on the build machine (it needs the libraries the app links
++against at their original paths) and uses only tools that ship with Mac OS X 10.6: `otool`,
++`install_name_tool`, `ditto`, `PlistBuddy`, `lipo`, `hdiutil`.
++
++## What it does
++
++1. Walks `otool -L` from the executable, recursively, and copies every library outside `/usr/lib` and
++   `/System` into `Contents/Frameworks` (symlinks resolved, one file per library name).
++2. Rewrites each copied library's install name, and every reference to it, to
++   `@executable_path/../Frameworks/<name>`.
++3. Re-signs ad hoc only the binaries that carried a signature before (none on PowerPC; arm64 binaries
++   stop loading once `install_name_tool` has touched them).
++4. Verifies that no binary in the bundle references a library outside it, and stops with an error if
++   one does.
++5. Lists strings in the bundled binaries that name the prefix the libraries came from (e.g.
++   `/opt/local/`), leaving out source-file and header paths. These are paths a library has compiled
++   in, such as a config or locale directory; they only matter if that code opens them at run time.
++
++References through `@rpath` or `@loader_path`, and two different libraries with the same file name,
++are refused rather than guessed at; MacPorts libraries use absolute paths.
++
++## One C++ runtime: the launcher
++
++On 10.6 the system frameworks Contour loads (ATS, CoreText, ImageIO, ColorSync, ... under
++ApplicationServices) link `/usr/lib/libstdc++.6.dylib`, and the app links GCC's newer
++`libstdc++.6.dylib`. dyld coalesces weak symbols, which template instantiations such as
++`std::basic_ofstream<char>` are, across all loaded images regardless of two-level namespaces, so
++some of the app's calls bind into the old library: an object built by one runtime is destroyed by the
++other. Seen on a 10.6.8 G5: `contour_macos_render_test` died with a bus error in
++`~basic_ofstream` -> `fclose` inside `/usr/lib/libstdc++.6.dylib`, and every start of the app prints
++about fifteen `malloc: *** error for object ...: pointer being freed was not allocated`. With
++`DYLD_LIBRARY_PATH` pointing at GCC's runtime directory, dyld satisfies the frameworks'
++`libstdc++.6.dylib` from there too, only one runtime is loaded, and both symptoms are gone. This is
++what the MacPorts wrapper `${prefix}/bin/contour` (`DYLD_LIBRARY_PATH=${prefix}/lib/libgcc`) does.
++
++So when the bundle carries a GCC runtime (libraries that came from a `.../libgcc/` directory), the
++script keeps them apart in `Contents/Frameworks/libgcc/` and makes `Contents/MacOS/contour-launcher`
++the bundle's `CFBundleExecutable`: a shell script that saves the incoming `DYLD_LIBRARY_PATH` in
++`CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH`, puts `Contents/Frameworks/libgcc` in front, and `exec`s
++the real `Contents/MacOS/contour` (same process, same name, same bundle). Only the GCC runtime goes on
++the path, not the other bundled libraries: dyld matches `DYLD_LIBRARY_PATH` by file name, and
++a bundled `libz.1.dylib` or `libiconv.2.dylib` must not replace the system's for the frameworks.
++
++The shell does not inherit that path: when `CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH` is present,
++the frontend gives the shell the saved value back (or no `DYLD_LIBRARY_PATH` at all). Otherwise
++every program started in the terminal would load the bundle's `libstdc++.6.dylib` in place of the one
++it was linked against, by name, whatever its path.
++
++A build with clang and libc++ (modern macOS) bundles no GCC runtime and gets no launcher.
++
++## Fewer libraries
++
++A default MacPorts build links 31 non-system libraries. Building with `-ssh -cairo`
++(`CONTOUR_WITH_LIBSSH2=OFF`, `CONTOUR_WITH_CAIRO=OFF`) drops libssh2 with OpenSSL, and cairo with
++pixman, the X11/xcb libraries and fontconfig. What that costs: the built-in SSH client
++(`CONTOUR_SSH`), and COLRv1 vector colour glyphs (there is no such font on 10.6 by default).
++
++## Checking a bundle
++
++- `DYLD_PRINT_LIBRARIES=1 Contour.app/Contents/MacOS/contour version`: every `dyld: loaded:` line
++  should be inside the bundle or the system.
++- `sudo dtruss -t open_nocancel -f …` (or `-t open`) while the app runs, to catch files opened under
++  the MacPorts prefix.
++- The real test: a Mac, or a user account, without MacPorts.
++
++The binary's minimum OS and CPU are those of the build: an app built on 10.6.8 PowerPC needs 10.6 and
++the CPU subtype the toolchain targeted.
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 7fc8e012a..18e44e176 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -207,19 +207,9 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+ 
+     include(GNUInstallDirs)
+ 
+-    # Two levels of bundling:
+-    #   CONTOUR_MACOS_BUNDLE            -> a real Contour.app (dock icon + Finder/`open` launch, no
+-    #                                     parent terminal). Runtime deps resolved via MacPorts, as
+-    #                                     for the plain binary. This is the "lite" bundle: everything
+-    #                                     you need to run it as a normal app on your own machine.
+-    #   CONTOUR_MACOS_BUNDLE_STANDALONE -> additionally copy every non-system dylib into
+-    #                                     Contents/Frameworks (fixup_bundle) so the .app runs with
+-    #                                     MacPorts deactivated. For distribution; slower install.
+-    # STANDALONE (declared as an option in the top-level CMakeLists) implies BUNDLE.
+-    if(CONTOUR_MACOS_BUNDLE_STANDALONE)
+-        set(CONTOUR_MACOS_BUNDLE ON)
+-    endif()
+-
++    # CONTOUR_MACOS_BUNDLE builds a real Contour.app (dock icon + Finder/`open` launch, no parent
++    # terminal) whose runtime deps resolve via MacPorts, as for the plain binary. A self-contained
++    # copy for distribution is made from it afterwards by packaging/make-standalone-app.sh.
+     if(CONTOUR_MACOS_BUNDLE)
+         # --- Contour.app with a Finder/dock icon. ---
+         # Dock/Finder icon: reuse contour's existing multi-resolution .icns. Adding it as a bundle
+@@ -235,22 +225,9 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+             MACOSX_BUNDLE_GUI_IDENTIFIER "org.contourterminal.Contour"
+             MACOSX_BUNDLE_BUNDLE_VERSION "${CONTOUR_VERSION_STRING}"
+             MACOSX_BUNDLE_SHORT_VERSION_STRING "${CONTOUR_VERSION}"
+-            MACOSX_BUNDLE_ICON_FILE "contour-logo.icns"
+-            INSTALL_RPATH "@executable_path/../Frameworks")
++            MACOSX_BUNDLE_ICON_FILE "contour-logo.icns")
+ 
+         install(TARGETS contour BUNDLE DESTINATION ".")
+-
+-        if(CONTOUR_MACOS_BUNDLE_STANDALONE)
+-            # fixup_bundle copies non-system dylibs (MacPorts libstdc++/libgcc_s, freetype, harfbuzz,
+-            # fontconfig, libunicode, yaml-cpp, ...) into Contents/Frameworks and rewrites load paths
+-            # to @executable_path-relative, so the app runs with MacPorts deactivated. System
+-            # frameworks (AppKit/Foundation/ApplicationServices) are left as-is.
+-            set(_bundle_app "\${CMAKE_INSTALL_PREFIX}/contour.app")
+-            install(CODE "
+-                include(BundleUtilities)
+-                fixup_bundle(\"${_bundle_app}\" \"\" \"\")
+-            " COMPONENT Runtime)
+-        endif()
+     else()
+         # Plain binary in bin/ (the MacPorts default; runtime deps resolved via MacPorts).
+         install(TARGETS contour RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+diff --git a/src/contour_macos/TerminalSession.cpp b/src/contour_macos/TerminalSession.cpp
+index 459fbb283..01a9de6b1 100644
+--- a/src/contour_macos/TerminalSession.cpp
++++ b/src/contour_macos/TerminalSession.cpp
+@@ -87,6 +87,14 @@ namespace
+         };
+         if (!isEnvironmentSet("LC_ALL") && !isEnvironmentSet("LC_CTYPE") && !isEnvironmentSet("LANG"))
+             exe.env["LANG"] = systemUtf8Locale();
++        if (auto const* saved = std::getenv("CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH"))
++        {
++            if (*saved != '\0')
++                exe.env["DYLD_LIBRARY_PATH"] = saved;
++            else
++                exe.removedEnvironment.emplace_back("DYLD_LIBRARY_PATH");
++            exe.removedEnvironment.emplace_back("CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH");
++        }
+         // No process placement: systemd scopes are a Linux concern, and makeDefaultProcessPlacement()
+         // answers NoPlacement everywhere else.
+         return std::make_unique<vtpty::Process>(
+diff --git a/src/contour_macos/packaging/make-standalone-app.sh b/src/contour_macos/packaging/make-standalone-app.sh
+new file mode 100755
+index 000000000..86b9a69f9
+--- /dev/null
++++ b/src/contour_macos/packaging/make-standalone-app.sh
+@@ -0,0 +1,206 @@
++#!/bin/bash
++# SPDX-License-Identifier: Apache-2.0
++#
++# Makes a self-contained copy of a built Contour.app. See docs/macos-standalone-bundle.md.
++#
++# Usage: make-standalone-app.sh [--no-dmg] <Contour.app> <output-dir>
++
++set -eu
++set -o pipefail
++
++make_dmg=1
++if [ "${1:-}" = "--no-dmg" ]; then
++    make_dmg=0
++    shift
++fi
++if [ $# -ne 2 ]; then
++    echo "usage: $0 [--no-dmg] <Contour.app> <output-dir>" >&2
++    exit 2
++fi
++
++source_app=${1%/}
++output_dir=$2
++if [ ! -d "$source_app/Contents/MacOS" ]; then
++    echo "error: $source_app is not an application bundle" >&2
++    exit 2
++fi
++
++work=$(mktemp -d -t contour-bundle)
++trap 'rm -rf "$work"' EXIT
++
++mkdir -p "$output_dir"
++app="$output_dir/Contour.app"
++rm -rf "$app"
++ditto "$source_app" "$app"
++
++plist="$app/Contents/Info.plist"
++executable_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
++version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null || echo unknown)
++executable="$app/Contents/MacOS/$executable_name"
++frameworks="$app/Contents/Frameworks"
++reference_base="@executable_path/../Frameworks"
++mkdir -p "$frameworks"
++
++bundled="$work/bundled"
++queue="$work/queue"
++: > "$bundled"
++echo "$executable" > "$queue"
++
++is_system() {
++    case "$1" in
++        /usr/lib/* | /System/*) return 0 ;;
++        *) return 1 ;;
++    esac
++}
++
++dependencies_of() {
++    local own_id
++    own_id=$(otool -D "$1" | tail -n +2)
++    otool -L "$1" | tail -n +2 | awk '{ print $1 }' | while read -r dependency; do
++        if [ "$dependency" != "$own_id" ]; then
++            echo "$dependency"
++        fi
++    done
++}
++
++while [ -s "$queue" ]; do
++    file=$(head -n 1 "$queue")
++    tail -n +2 "$queue" > "$work/queue.next"
++    mv "$work/queue.next" "$queue"
++
++    dependencies_of "$file" > "$work/deps"
++    while read -r dependency; do
++        if is_system "$dependency"; then
++            continue
++        fi
++        case "$dependency" in
++            @executable_path/*) continue ;;
++            @rpath/* | @loader_path/*)
++                echo "error: $file references $dependency; only absolute references are handled" >&2
++                exit 1
++                ;;
++        esac
++        if cut -f 1 "$bundled" | grep -qxF "$dependency"; then
++            continue
++        fi
++        name=$(basename "$dependency")
++        case "$(basename "$(dirname "$dependency")")" in
++            libgcc) relative="libgcc/$name" ;;
++            *) relative=$name ;;
++        esac
++        if cut -f 2 "$bundled" | sed 's|.*/||' | grep -qxF "$name"; then
++            echo "error: two different libraries are named $name ($dependency)" >&2
++            exit 1
++        fi
++        if [ ! -e "$dependency" ]; then
++            echo "error: $dependency (needed by $file) does not exist" >&2
++            exit 1
++        fi
++        mkdir -p "$(dirname "$frameworks/$relative")"
++        cp -L "$dependency" "$frameworks/$relative"
++        chmod u+w "$frameworks/$relative"
++        printf '%s\t%s\n' "$dependency" "$relative" >> "$bundled"
++        echo "$frameworks/$relative" >> "$queue"
++    done < "$work/deps"
++done
++
++binaries="$work/binaries"
++{
++    echo "$executable"
++    find "$frameworks" -type f -name '*.dylib'
++} > "$binaries"
++
++was_signed="$work/signed"
++: > "$was_signed"
++while read -r file; do
++    if otool -l "$file" | grep -q LC_CODE_SIGNATURE; then
++        echo "$file" >> "$was_signed"
++    fi
++done < "$binaries"
++
++while IFS="$(printf '\t')" read -r original name; do
++    install_name_tool -id "$reference_base/$name" "$frameworks/$name"
++done < "$bundled"
++
++while read -r file; do
++    set --
++    dependencies_of "$file" > "$work/deps"
++    while read -r dependency; do
++        name=$(awk -F '\t' -v d="$dependency" '$1 == d { print $2 }' "$bundled")
++        if [ -n "$name" ]; then
++            set -- "$@" -change "$dependency" "$reference_base/$name"
++        fi
++    done < "$work/deps"
++    if [ $# -gt 0 ]; then
++        install_name_tool "$@" "$file"
++    fi
++done < "$binaries"
++
++while read -r file; do
++    codesign --force --sign - "$file"
++done < "$was_signed"
++
++if cut -f 2 "$bundled" | grep -q '^libgcc/'; then
++    launcher_name="$executable_name-launcher"
++    cat > "$app/Contents/MacOS/$launcher_name" <<LAUNCHER
++#!/bin/sh
++here=\$(cd "\$(dirname "\$0")" && pwd)
++export CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH="\${DYLD_LIBRARY_PATH-}"
++export DYLD_LIBRARY_PATH="\$here/../Frameworks/libgcc\${DYLD_LIBRARY_PATH:+:\$DYLD_LIBRARY_PATH}"
++exec "\$here/$executable_name" "\$@"
++LAUNCHER
++    chmod 755 "$app/Contents/MacOS/$launcher_name"
++    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $launcher_name" "$plist"
++    echo "Launcher: Contents/MacOS/$launcher_name puts Contents/Frameworks/libgcc first on DYLD_LIBRARY_PATH"
++fi
++
++status=0
++while read -r file; do
++    otool -L "$file" | tail -n +2 | awk '{ print $1 }' | while read -r dependency; do
++        case "$dependency" in
++            /usr/lib/* | /System/* | @executable_path/*) ;;
++            *) echo "unbundled reference: $(basename "$file") -> $dependency" ;;
++        esac
++    done
++done < "$binaries" > "$work/unbundled"
++if [ -s "$work/unbundled" ]; then
++    cat "$work/unbundled" >&2
++    status=1
++fi
++
++prefixes=$(cut -f 1 "$bundled" | awk -F / 'NF > 3 { print "/" $2 "/" $3 "/" }' | sort -u)
++echo "Bundled $(wc -l < "$bundled" | tr -d ' ') libraries into $frameworks:"
++cut -f 2 "$bundled" | sort | while read -r name; do
++    printf '  %8d  %s\n' "$(stat -f %z "$frameworks/$name")" "$name"
++done
++echo "App size: $(du -sh "$app" | cut -f 1)"
++
++if [ -n "$prefixes" ]; then
++    for prefix in $prefixes; do
++        while read -r file; do
++            strings -a "$file" | grep -F "$prefix" | grep -vE '\.(c|cc|cpp|cxx|h|hh|hpp|m|mm|inl)$|/include/' \
++                | sed "s|^|  $(basename "$file"): |" || true
++        done < "$binaries"
++    done | sort -u > "$work/strings"
++    if [ -s "$work/strings" ]; then
++        echo "Compiled-in paths under $(echo $prefixes), source-file names left out (informational; they only"
++        echo "matter if the code opens them at run time):"
++        cat "$work/strings"
++    fi
++fi
++
++if [ "$status" -ne 0 ]; then
++    echo "error: the bundle still references libraries outside it" >&2
++    exit "$status"
++fi
++
++if [ "$make_dmg" -eq 1 ]; then
++    architectures=$(lipo -info "$executable" | sed -e 's/.*: //' -e 's/ *$//' | tr ' ' '-')
++    staging="$work/dmg"
++    mkdir -p "$staging"
++    ditto "$app" "$staging/Contour.app"
++    ln -s /Applications "$staging/Applications"
++    dmg="$output_dir/Contour-$version-$architectures.dmg"
++    hdiutil create -quiet -ov -srcfolder "$staging" -volname "Contour $version" -format UDZO "$dmg"
++    echo "Disk image: $dmg"
++fi

@@ -1,0 +1,157 @@
+From 01ac191249b4eec6995db8f1e36c10760c59e1dd Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 18:17:11 +0000
+Subject: [PATCH 17/21] fix(vendor): fall back by character set when CoreText's
+ choice lacks the glyph
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+CoreTextLocator::resolve() returned whatever CTFontCreateForString picked,
+which answers from its anchor font's cascade list and on 10.6 does not
+always reach a font that has the codepoint: for U+20D7 COMBINING RIGHT
+ARROW ABOVE (as in x⃗) it returns AquaKana, which lacks it, although
+Arial Unicode MS (the only one of 248 installed fonts on a 10.6.8 G5
+that has it) does. OpenShaper's coverage check then rightly rejected
+AquaKana and drew the replacement character instead.
+
+resolve() now checks the suggestion with CTFontGetGlyphsForCharacters
+(default-ignorable codepoints -- joiners, variation selectors, tags --
+left out, as fonts legitimately leave them unmapped), and when it does
+not cover the text asks CoreText for the installed fonts whose
+kCTFontCharacterSetAttribute contains all of it (10.5+), puts the first
+that really maps them -- a monospaced one if any, never LastResort --
+ahead of the suggestion. Measured on the G5: 8-50 ms for a first query,
+~0 ms once the font server has cached it; only reached when the
+suggestion fails.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/text_shaper/CoreTextLocator.mm | 97 ++++++++++++++++++++++++++++++
+ 1 file changed, 97 insertions(+)
+
+diff --git a/src/text_shaper/CoreTextLocator.mm b/src/text_shaper/CoreTextLocator.mm
+index 4bbf32a80..0c0e4bcd2 100644
+--- a/src/text_shaper/CoreTextLocator.mm
++++ b/src/text_shaper/CoreTextLocator.mm
+@@ -19,6 +19,7 @@
+ #include <type_traits>
+ #include <unordered_map>
+ #include <utility>
++#include <vector>
+ 
+ // CoreText became a standalone framework only in macOS 10.8; before that its headers and symbols
+ // live in the ApplicationServices umbrella, which still re-exports it on every later release.
+@@ -106,6 +107,93 @@ namespace
+             kCFAllocatorDefault, keys, values, count, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
+     }
+ 
++    [[nodiscard]] constexpr bool isDefaultIgnorable(char32_t codepoint) noexcept
++    {
++        return codepoint == 0x00AD || (codepoint >= 0x200B && codepoint <= 0x200F)
++               || (codepoint >= 0x2060 && codepoint <= 0x206F) || (codepoint >= 0xFE00 && codepoint <= 0xFE0F)
++               || codepoint == 0xFEFF || (codepoint >= 0xE0000 && codepoint <= 0xE0FFF);
++    }
++
++    /// The UTF-16 of @p codepoints a font must map to render them, without the default-ignorable
++    /// ones (joiners, variation selectors, tags) that fonts legitimately leave unmapped.
++    [[nodiscard]] std::vector<UniChar> requiredCharacters(gsl::span<char32_t const> codepoints)
++    {
++        auto result = std::vector<UniChar> {};
++        for (auto const codepoint: codepoints)
++        {
++            if (isDefaultIgnorable(codepoint))
++                continue;
++            if (codepoint >= 0x10000)
++            {
++                auto const value = codepoint - 0x10000;
++                result.push_back(static_cast<UniChar>(0xD800 + (value >> 10)));
++                result.push_back(static_cast<UniChar>(0xDC00 + (value & 0x3FF)));
++            }
++            else
++                result.push_back(static_cast<UniChar>(codepoint));
++        }
++        return result;
++    }
++
++    [[nodiscard]] bool coversAll(CTFontRef font, std::vector<UniChar> const& characters)
++    {
++        if (!font)
++            return false;
++        if (characters.empty())
++            return true;
++        auto glyphs = std::vector<CGGlyph>(characters.size());
++        return CTFontGetGlyphsForCharacters(
++            font, characters.data(), glyphs.data(), static_cast<CFIndex>(characters.size()));
++    }
++
++    [[nodiscard]] bool isLastResort(CTFontRef font)
++    {
++        auto const name = CFObject<CFStringRef>(CTFontCopyPostScriptName(font));
++        return name && CFStringCompare(name.get(), CFSTR("LastResort"), 0) == kCFCompareEqualTo;
++    }
++
++    /// Asks CoreText for the installed fonts whose character set contains all of @p characters and
++    /// returns one that really maps them, preferring a monospaced one.
++    ///
++    /// CTFontCreateForString answers from its argument's cascade list, which on 10.6 does not always
++    /// reach a covering font: for U+20D7 (COMBINING RIGHT ARROW ABOVE) it returns AquaKana, which
++    /// lacks it, while Arial Unicode MS has it. Matching on kCTFontCharacterSetAttribute (10.5+) asks
++    /// the font server by content instead; it answers in milliseconds and caches.
++    [[nodiscard]] CFObject<CTFontRef> matchByCharacterSet(std::vector<UniChar> const& characters)
++    {
++        auto const string = CFObject<CFStringRef>(CFStringCreateWithCharacters(
++            kCFAllocatorDefault, characters.data(), static_cast<CFIndex>(characters.size())));
++        auto const set = CFObject<CFMutableCharacterSetRef>(CFCharacterSetCreateMutable(kCFAllocatorDefault));
++        if (!string || !set)
++            return {};
++        CFCharacterSetAddCharactersInString(set.get(), string.get());
++        void const* keys[] = { kCTFontCharacterSetAttribute };
++        void const* values[] = { set.get() };
++        auto const attributes = cfDictionary(keys, values, 1);
++        auto const descriptor =
++            CFObject<CTFontDescriptorRef>(CTFontDescriptorCreateWithAttributes(attributes.get()));
++        auto const matches =
++            CFObject<CFArrayRef>(CTFontDescriptorCreateMatchingFontDescriptors(descriptor.get(), nullptr));
++        if (!matches)
++            return {};
++
++        constexpr CFIndex MaxCandidates = 32;
++        auto fallback = CFObject<CTFontRef> {};
++        auto const count = std::min(CFArrayGetCount(matches.get()), MaxCandidates);
++        for (CFIndex i = 0; i < count; ++i)
++        {
++            auto font = CFObject<CTFontRef>(CTFontCreateWithFontDescriptor(
++                static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(matches.get(), i)), 16.0, nullptr));
++            if (!font || isLastResort(font.get()) || !coversAll(font.get(), characters))
++                continue;
++            if (CTFontGetSymbolicTraits(font.get()) & kCTFontMonoSpaceTrait)
++                return font;
++            if (!fallback)
++                fallback = std::move(font);
++        }
++        return fallback;
++    }
++
+     /// Resolves the on-disk file path of a CTFont, returning true and filling @p out on success.
+     ///
+     /// Prefers kCTFontURLAttribute (reliable on modern macOS). On older systems (notably 10.6) that
+@@ -450,6 +538,15 @@ FontSourceList CoreTextLocator::resolve(gsl::span<char32_t const> codepoints)
+         return fonts;
+     auto const font = CFObject<CTFontRef>(
+         CTFontCreateForString(base.get(), string.get(), CFRangeMake(0, CFStringGetLength(string.get()))));
++    auto const characters = requiredCharacters(codepoints);
++    if (!coversAll(font.get(), characters))
++    {
++        if (auto const covering = matchByCharacterSet(characters))
++        {
++            locatorLog()("CoreText's fallback does not cover the text; using a font matched by character set.");
++            _d->appendFont(fonts, covering.get());
++        }
++    }
+     _d->appendFont(fonts, font.get());
+     return fonts;
+ }
+-- 
+2.43.0
+

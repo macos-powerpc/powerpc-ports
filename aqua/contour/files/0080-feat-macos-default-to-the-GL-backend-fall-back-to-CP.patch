@@ -1,0 +1,276 @@
+From 12c63f2a3061f4f4d0070dbcc54c7083c3cb29bc Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 19:02:24 +0000
+Subject: [PATCH 80/82] feat(macos): default to the GL backend, fall back to
+ CPU where it cannot run
+
+GL becomes the default renderer (env CONTOUR_RENDER / defaults
+"renderer" still choose). Selecting it used to fall back only when no
+accelerated pixel format or context could be created; a Radeon 9200
+(G4 Mac mini, OpenGL 1.3) has both, so its window stayed blank.
+
+With the context current and before the session is created,
+GLRenderTarget::probe() (bridged as bridge_gl_probe) now checks that
+GL_VERSION is 2.0 or later, that the backend's shaders compile and link,
+and that CGL keeps fragment processing on the GPU. Otherwise the view
+logs why, drops the context and uses the CPU backend.
+
+Verified: on a G5 (GeForce 6600) GL is chosen and renders the same
+pixels as the CPU backend (render test driver, 31 of 32 cases identical,
+the 32nd a 4-pixel sampling difference in a rescaled sixel); on a G4 Mac
+mini the log reads "GL backend unusable (ATI Radeon 9200 OpenGL Engine
+offers OpenGL 1.3 ATI-1.5.48; the GL backend needs 2.0)" and the window
+renders through the CPU backend.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ docs/macos-settings.md               |  9 ++--
+ src/contour_macos/GLRenderTarget.cpp | 62 ++++++++++++++++++++++++++++
+ src/contour_macos/GLRenderTarget.h   |  6 +++
+ src/contour_macos/SessionBridge.cpp  | 14 +++++++
+ src/contour_macos/SessionBridge.h    |  3 ++
+ src/contour_macos/TerminalView.mm    | 24 +++++++----
+ src/contour_macos/main.mm            |  5 ++-
+ 7 files changed, 111 insertions(+), 12 deletions(-)
+
+diff --git a/docs/macos-settings.md b/docs/macos-settings.md
+index c851fa50d..4891aa641 100644
+--- a/docs/macos-settings.md
++++ b/docs/macos-settings.md
+@@ -27,7 +27,7 @@ Changes take effect on the **next launch** — there is no live-reload yet.
+ | Setting | `defaults` key | Type | Env var | Built-in default | Notes |
+ |---|---|---|---|---|---|
+ | Color theme | `theme` | string | `CONTOUR_THEME` | `dark` | Any value other than `light` is treated as `dark`. |
+-| Render backend | `renderer` | string | `CONTOUR_RENDER` | `cpu` | `gl` or `opengl` selects the OpenGL 2.0 backend; anything else is the CPU (CoreGraphics) backend. |
++| Render backend | `renderer` | string | `CONTOUR_RENDER` | `gl` | `gl` or `opengl` selects the OpenGL 2.0 backend; anything else is the CPU (CoreGraphics) backend. GL is used only where it can run: OpenGL 2.0 or later, the backend's shaders compile and link, and the fragment shader runs on the GPU. Otherwise (e.g. a Radeon 9200 Mac mini, OpenGL 1.3) the window uses the CPU backend and the reason goes to the system log. The window title ends in " — GL" while the GL backend is in use. |
+ | Font family | `fontFamily` | string | — | `Menlo` | No env override (font testing is rare enough to not need one). |
+ | Font size | `fontSize` | float | — | `14.0` | Values `<= 0.0` are treated as unset and fall back to the default. |
+ | SSH destination | `ssh` | string | `CONTOUR_SSH` | *(unset = local shell)* | `user@host[:port]`. An empty/unset value spawns a local shell instead of connecting over SSH. |
+@@ -45,8 +45,11 @@ defaults write org.contourterminal.Contour fontSize -float 16
+ # Turn the scrollbar on persistently
+ defaults write org.contourterminal.Contour scrollbar -bool true
+ 
+-# One-off GL-backend test without touching persisted settings
+-CONTOUR_RENDER=gl contour
++# One-off CPU-backend run without touching persisted settings
++CONTOUR_RENDER=cpu contour
++
++# Persist the CPU backend
++defaults write org.contourterminal.Contour renderer cpu
+ 
+ # Persist a default SSH destination (every new window connects there)
+ defaults write org.contourterminal.Contour ssh someuser@example.com
+diff --git a/src/contour_macos/GLRenderTarget.cpp b/src/contour_macos/GLRenderTarget.cpp
+index a6cc2c69e..2dabc2ad8 100644
+--- a/src/contour_macos/GLRenderTarget.cpp
++++ b/src/contour_macos/GLRenderTarget.cpp
+@@ -7,11 +7,13 @@
+ // core — shaders, VBOs, glActiveTexture (1.3), glBlendFuncSeparate (1.4) — and <OpenGL/glext.h>
+ // carries any remaining tokens. We deliberately stay within GL 2.0 core so the same code builds on
+ // the 10.5 SDK (the safe PPC baseline) and runs on 10.6. Nothing here needs a 3.0+ core profile.
++#include <OpenGL/OpenGL.h>
+ #include <OpenGL/gl.h>
+ #include <OpenGL/glext.h>
+ 
+ #include <cstdio>
+ #include <cstring>
++#include <format>
+ #include <ostream>
+ #include <vector>
+ 
+@@ -116,6 +118,66 @@ void GLRenderTarget::setClearColor(float r, float g, float b, float a) noexcept
+     _clearA = a;
+ }
+ 
++bool GLRenderTarget::probe(std::string& reason)
++{
++    auto const* const version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
++    auto const* const rendererName = reinterpret_cast<char const*>(glGetString(GL_RENDERER));
++    if (!version)
++    {
++        reason = "no current OpenGL context";
++        return false;
++    }
++    auto const renderer = std::string(rendererName ? rendererName : "unknown renderer");
++    auto major = 0;
++    auto minor = 0;
++    if (std::sscanf(version, "%d.%d", &major, &minor) != 2 || major < 2)
++    {
++        reason = std::format("{} offers OpenGL {}; the GL backend needs 2.0", renderer, version);
++        return false;
++    }
++
++    unsigned const vs = compileShader(GL_VERTEX_SHADER, kVertexShader);
++    unsigned const fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
++    if (!vs || !fs)
++    {
++        if (vs)
++            glDeleteShader(vs);
++        if (fs)
++            glDeleteShader(fs);
++        reason = std::format("{}: the GL backend's shaders do not compile", renderer);
++        return false;
++    }
++    unsigned const program = glCreateProgram();
++    glAttachShader(program, vs);
++    glAttachShader(program, fs);
++    glBindAttribLocation(program, 0, "aPosition");
++    glBindAttribLocation(program, 1, "aTexCoord");
++    glLinkProgram(program);
++    glDeleteShader(vs);
++    glDeleteShader(fs);
++    GLint linked = GL_FALSE;
++    glGetProgramiv(program, GL_LINK_STATUS, &linked);
++    if (linked != GL_TRUE)
++    {
++        glDeleteProgram(program);
++        reason = std::format("{}: the GL backend's shader program does not link", renderer);
++        return false;
++    }
++
++    glUseProgram(program);
++    GLint gpuFragmentProcessing = 1;
++    if (auto* const context = CGLGetCurrentContext())
++        CGLGetParameter(context, kCGLCPGPUFragmentProcessing, &gpuFragmentProcessing);
++    glUseProgram(0);
++    glDeleteProgram(program);
++    if (!gpuFragmentProcessing)
++    {
++        reason = std::format("{} would run the GL backend's fragment shader on the CPU", renderer);
++        return false;
++    }
++    return true;
++}
++
+ void GLRenderTarget::initializeGL()
+ {
+     if (_program)
+diff --git a/src/contour_macos/GLRenderTarget.h b/src/contour_macos/GLRenderTarget.h
+index 3071d425f..7d8a812d1 100644
+--- a/src/contour_macos/GLRenderTarget.h
++++ b/src/contour_macos/GLRenderTarget.h
+@@ -7,6 +7,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <string>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -43,6 +44,11 @@ class GLRenderTarget final:
+     /// the owning view creates the context and makes it current only once its NSOpenGLView is set up.
+     void initializeGL();
+ 
++    /// Whether this backend can run, with good performance, on the GL context current on the calling
++    /// thread: OpenGL 2.0 or later, its shaders compile and link, and CGL keeps fragment processing on
++    /// the GPU. Fills @p reason when it cannot. Leaves no GL objects behind.
++    [[nodiscard]] static bool probe(std::string& reason);
++
+     /// Releases all GL objects. Must be called with the context current (e.g. from the view's
+     /// teardown). Idempotent.
+     void teardownGL();
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index d2b7b195a..97fa0aefe 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -162,6 +162,20 @@ char* bridge_working_directory(TerminalSession* session)
+     return strdup(cwd.c_str());
+ }
+ 
++int bridge_gl_probe(char* reason, int reasonSize)
++{
++    auto why = std::string {};
++    if (GLRenderTarget::probe(why))
++        return 1;
++    if (reason && reasonSize > 0)
++    {
++        auto const length = std::min(why.size(), static_cast<size_t>(reasonSize - 1));
++        std::memcpy(reason, why.data(), length);
++        reason[length] = '\0';
++    }
++    return 0;
++}
++
+ void bridge_gl_initialize(TerminalSession* session)
+ {
+     if (GLRenderTarget* gl = session->glTarget())
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index ea345bcab..01f18249f 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -102,6 +102,9 @@ char* bridge_working_directory(TerminalSession* session);
+ /// context exists (creates the program/atlas), bridge_gl_teardown() before the context is torn
+ /// down. No-ops under the CPU backend.
+ void bridge_gl_initialize(TerminalSession* session);
++/// Whether the GL backend can run on the GL context current on the calling thread (see
++/// GLRenderTarget::probe). Returns 1 if so; otherwise 0 and a NUL-terminated reason in @p reason.
++int bridge_gl_probe(char* reason, int reasonSize);
+ void bridge_gl_teardown(TerminalSession* session);
+ 
+ void bridge_destroy(TerminalSession* session);
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index e322e1b70..3bf01e82a 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -348,16 +348,26 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     if (renderMode == contour_macos::BridgeRender_OpenGL)
+     {
+         [self createGLContext];
++        if (_glContext)
++        {
++            [_glContext makeCurrentContext];
++            char reason[256] = { 0 };
++            if (!contour_macos::bridge_gl_probe(reason, (int) sizeof(reason)))
++            {
++                NSLog(@"TerminalView: GL backend unusable (%s)", reason);
++                [NSOpenGLContext clearCurrentContext];
++                [_glContext release];
++                _glContext = nil;
++            }
++        }
+         if (!_glContext)
+         {
+-            // No GL context: fall back to the CPU backend rather than create a GL session with no
+-            // context (which would bus-error at atlas setup).
+-            NSLog(@"TerminalView: GL unavailable, falling back to CPU renderer");
++            // No usable GL: fall back to the CPU backend rather than create a GL session without
++            // a working context (which would bus-error at atlas setup, or draw nothing).
++            NSLog(@"TerminalView: falling back to the CPU renderer");
+             renderMode = contour_macos::BridgeRender_CPU;
+             _renderMode = contour_macos::BridgeRender_CPU;
+         }
+-        else
+-            [_glContext makeCurrentContext];
+     }
+ 
+     _session = contour_macos::bridge_create(static_cast<int>(frame.size.width),
+@@ -477,8 +487,8 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ }
+ 
+ // Sets the window title, appending the render-backend indicator. GL sessions get a trailing
+-// " — GL" so it is obvious which backend a window is actually using; CPU sessions (the default)
+-// get no suffix to keep the common case clean. All title paths funnel through here so the tag is
++// " — GL" so it is obvious which backend a window is actually using; CPU sessions get no suffix to
++// keep that case clean. All title paths funnel through here so the tag is
+ // consistent whether the title came from the working directory or a shell OSC sequence.
+ - (void)setWindowTitle:(NSString*)title
+ {
+diff --git a/src/contour_macos/main.mm b/src/contour_macos/main.mm
+index 075ac930f..2716aa056 100644
+--- a/src/contour_macos/main.mm
++++ b/src/contour_macos/main.mm
+@@ -67,11 +67,12 @@ static NSString* configuredFontFamily(void)
+     if (![theme isEqualToString:@"light"])
+         theme = @"dark";
+ 
+-    // Render backend: env CONTOUR_RENDER, else defaults "renderer", else "cpu".
++    // Render backend: env CONTOUR_RENDER, else defaults "renderer", else "gl" (the view falls back to
++    // the CPU backend where the GL one cannot run).
+     char const* renderEnv = getenv("CONTOUR_RENDER");
+     NSString* rendererDefault = [defaults stringForKey:@"renderer"];
+     NSString* renderStr = renderEnv ? [NSString stringWithUTF8String:renderEnv]
+-                                    : (rendererDefault ? rendererDefault : @"cpu");
++                                    : (rendererDefault ? rendererDefault : @"gl");
+     int renderMode =
+         ([renderStr isEqualToString:@"gl"] || [renderStr isEqualToString:@"opengl"]) ? 1 : 0;
+ 

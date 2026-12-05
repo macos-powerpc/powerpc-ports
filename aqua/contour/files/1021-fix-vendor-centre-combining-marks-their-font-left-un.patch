@@ -1,0 +1,232 @@
+From c398dec7f28a97222b1058ad7adc77cf3f2e7ac2 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 19:01:37 +0000
+Subject: [PATCH 21/21] fix(vendor): centre combining marks their font left
+ unpositioned
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+U+20D7 COMBINING RIGHT ARROW ABOVE (x⃗) now gets a font on 10.6 -- Arial
+Unicode MS, the only one that has it -- but that font has GPOS without
+an anchor for it and no GDEF mark class, so HarfBuzz neither positions
+it nor zeroes its advance (and skips its own fallback mark positioning,
+which it reserves for fonts with no GPOS at all): the arrow comes back
+as a spacing glyph AFTER the base. Over a narrow x that half works;
+after F or a it lands in the next cell, over a following "|" it reads
+as an up arrow, and at a fixed height it runs into capitals.
+
+OpenShaper now notes, BEFORE hb_buffer_normalize_glyphs() rewrites all
+offsets relative to the cluster, which glyphs render a combining mark
+(Mn/Me) that came back with no offset, in clusters whose glyphs map one
+to one onto their codepoints (so reordering and ligating scripts are
+never touched); GlyphPosition::unpositionedMark carries that to the
+renderer. TextRenderer centres such a mark over its base glyph's ink,
+moves it clear of the base above or below by one pixel, and keeps it
+inside its own row (ink in neighbouring rows is not repainted when only
+this row is redrawn). Marks HarfBuzz did position -- Menlo's Vietnamese
+stacks -- are drawn exactly as before.
+
+Verified with the render test driver on a 10.6.8 G5: x⃗ F⃗ |a⃗||b⃗| draw
+the arrow over the letter; combining/math/korean/cjk unchanged
+otherwise; GL output identical to CPU.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/text_shaper/OpenShaper.cpp    | 43 ++++++++++++++++++++++
+ src/text_shaper/Shaper.hpp        |  6 ++++
+ src/vtrasterizer/TextRenderer.cpp | 59 ++++++++++++++++++++++++++++++-
+ 3 files changed, 107 insertions(+), 1 deletion(-)
+
+diff --git a/src/text_shaper/OpenShaper.cpp b/src/text_shaper/OpenShaper.cpp
+index 3f3568da9..e4cd09ec0 100644
+--- a/src/text_shaper/OpenShaper.cpp
++++ b/src/text_shaper/OpenShaper.cpp
+@@ -9,6 +9,7 @@
+ #include <core/Times.hpp>
+ 
+ #include <libunicode/convert.h>
++#include <libunicode/ucd.h>
+ #include <libunicode/ucd_fmt.h>
+ 
+ #if __has_include(<cairo-ft.h>) && !defined(CONTOUR_WITHOUT_CAIRO)
+@@ -594,6 +595,44 @@ namespace
+         bool coverageTried = false;
+     };
+ 
++    /// The (cluster, glyph) pairs of a freshly shaped buffer, BEFORE hb_buffer_normalize_glyphs(),
++    /// that render a combining mark (Mn/Me) the font did not position: no offset at all, where the
++    /// cluster's glyphs map one to one onto its codepoints (so reordering and ligating scripts are left
++    /// alone). Normalization rewrites every offset relative to the cluster, so this has to be read first.
++    [[nodiscard]] std::vector<std::pair<unsigned, unsigned>> findUnpositionedMarks(
++        hb_buffer_t* hbBuf, u32string_view codepoints, std::span<unsigned const> clusters)
++    {
++        auto result = std::vector<std::pair<unsigned, unsigned>> {};
++        auto const glyphCount = hb_buffer_get_length(hbBuf);
++        hb_glyph_info_t const* info = hb_buffer_get_glyph_infos(hbBuf, nullptr);
++        hb_glyph_position_t const* pos = hb_buffer_get_glyph_positions(hbBuf, nullptr);
++        auto glyphBegin = 0u;
++        while (glyphBegin < glyphCount)
++        {
++            auto const cluster = info[glyphBegin].cluster;
++            auto glyphEnd = glyphBegin;
++            while (glyphEnd < glyphCount && info[glyphEnd].cluster == cluster)
++                ++glyphEnd;
++            auto const codepointBegin = static_cast<size_t>(std::ranges::find(clusters, cluster) - clusters.begin());
++            auto codepointEnd = codepointBegin;
++            while (codepointEnd < clusters.size() && clusters[codepointEnd] == cluster)
++                ++codepointEnd;
++            if (glyphEnd - glyphBegin == codepointEnd - codepointBegin)
++            {
++                for (auto k = 1u; k < glyphEnd - glyphBegin; ++k)
++                {
++                    auto const codepoint = codepoints[codepointBegin + k];
++                    if (pos[glyphBegin + k].x_offset == 0 && pos[glyphBegin + k].y_offset == 0
++                        && (unicode::general_category::is_nonspacing_mark(codepoint)
++                            || unicode::general_category::is_enclosing_mark(codepoint)))
++                        result.emplace_back(cluster, info[glyphBegin + k].codepoint);
++                }
++            }
++            glyphBegin = glyphEnd;
++        }
++        return result;
++    }
++
+     /// Shapes @p codepoints with @p hbFont alone, applying no fallback.
+     ///
+     /// Deliberately inspects nothing beyond its own output: glyphs an earlier call left unresolved must
+@@ -642,6 +681,7 @@ namespace
+         }
+ 
+         hb_shape(hbFont, hbBuf, hbFeatures.data(), static_cast<unsigned int>(hbFeatures.size()));
++        auto const unpositionedMarks = findUnpositionedMarks(hbBuf, codepoints, clusters);
+         hb_buffer_normalize_glyphs(hbBuf); // TODO: lookup again what this one does
+ 
+         auto const glyphCount = hb_buffer_get_length(hbBuf);
+@@ -671,6 +711,9 @@ namespace
+             gpos.advance.x = static_cast<int>(static_cast<double>(pos[i].x_advance) / 64.0);
+             gpos.advance.y = static_cast<int>(static_cast<double>(pos[i].y_advance) / 64.0);
+             gpos.presentation = presentation;
++            gpos.unpositionedMark =
++                std::ranges::find(unpositionedMarks, std::pair { info[i].cluster, info[i].codepoint })
++                != unpositionedMarks.end();
+ 
+             auto const missing = glyphMissing(gpos);
+             output.anyMissing = output.anyMissing || missing;
+diff --git a/src/text_shaper/Shaper.hpp b/src/text_shaper/Shaper.hpp
+index 05e188acb..436e79fb2 100644
+--- a/src/text_shaper/Shaper.hpp
++++ b/src/text_shaper/Shaper.hpp
+@@ -86,6 +86,12 @@ struct GlyphPosition
+     /// which overshoot the terminal grid and draw the next glyph a cell too far; the cluster is the only
+     /// datum that pins each glyph back to its one cell. @see TextRenderer::renderTextGroup.
+     unsigned cluster {};
++
++    /// A combining mark (Mn/Me) its font did not position: HarfBuzz returned it with no offset, so it
++    /// lands wherever the font's advances put it -- for U+20D7 in Arial Unicode MS, a spacing arrow AFTER
++    /// the base. The renderer centres it over its base glyph instead. Set only where a cluster's glyphs
++    /// map one to one onto its codepoints, so reordering and ligating scripts are never touched.
++    bool unpositionedMark = false;
+ };
+ 
+ using ShapeResult = std::vector<GlyphPosition>;
+diff --git a/src/vtrasterizer/TextRenderer.cpp b/src/vtrasterizer/TextRenderer.cpp
+index b76597510..9987e71ad 100644
+--- a/src/vtrasterizer/TextRenderer.cpp
++++ b/src/vtrasterizer/TextRenderer.cpp
+@@ -131,6 +131,7 @@ Making use of reserved glyph slots
+ #include <core/log/Assert.hpp>
+ 
+ #include <algorithm>
++#include <optional>
+ #include <ranges>
+ 
+ using crispy::Point;
+@@ -716,20 +717,75 @@ void TextRenderer::renderTextGroup(std::u32string_view codepoints,
+         }
+         auto cellPen = pen;
+         cellPen.x += (static_cast<int>(gp.cluster - baseCluster) * cellWidth + advanceWithinCluster) * advanceScale;
+-        advanceWithinCluster += gp.advance.x;
++        if (!gp.unpositionedMark)
++            advanceWithinCluster += gp.advance.x;
+         return cellPen;
+     };
+ 
++    // A combining mark its font left unpositioned (see text::GlyphPosition::unpositionedMark) is centred
++    // over its base glyph's ink, and moved clear of it above or below, instead of being drawn where the
++    // font's advances put it -- for U+20D7 from Arial Unicode MS, after the base, mostly in the next
++    // cell, at a fixed height that runs into capitals. It stays within its own row: ink in the rows
++    // around it would not be repainted when only this one is redrawn.
++    constexpr auto MarkGap = 1;
++    auto const cellHeight = unbox<int>(_gridMetrics.cellSize.height);
++    auto clusterCellBottom = pen.y;
++    auto baseInkLeft = pen.x;
++    auto baseInkWidth = cellWidth * advanceScale;
++    auto baseInkTop = 0;
++    auto baseInkBottom = 0;
++    auto currentCluster = std::optional<unsigned> {};
++    auto const placeRelativeToBase = [&](crispy::Point& glyphPen,
++                                         text::GlyphPosition const& gp,
++                                         AtlasTileAttributes const& attributes,
++                                         bool startsCluster) noexcept {
++        auto const width = unbox<int>(attributes.bitmapSize.width);
++        auto const height = unbox<int>(attributes.bitmapSize.height);
++        if (startsCluster)
++        {
++            if (width > 0 && height > 0)
++            {
++                baseInkLeft = glyphPen.x;
++                baseInkWidth = width;
++                baseInkTop = glyphPen.y;
++                baseInkBottom = glyphPen.y + height;
++            }
++            return;
++        }
++        if (!gp.unpositionedMark)
++            return;
++        glyphPen.x = baseInkLeft + (baseInkWidth - width) / 2;
++        if (baseInkBottom <= baseInkTop)
++            return;
++        auto const markTop = glyphPen.y;
++        auto const markBottom = glyphPen.y + height;
++        if (markTop + markBottom < baseInkTop + baseInkBottom)
++            glyphPen.y -= std::max(0, markBottom - (baseInkTop - MarkGap));
++        else
++            glyphPen.y += std::max(0, (baseInkBottom + MarkGap) - markTop);
++        glyphPen.y = std::max(clusterCellBottom - cellHeight, std::min(glyphPen.y, clusterCellBottom - height));
++    };
++
+     for (auto const& glyphPosition: glyphPositions)
+     {
+         auto const cellPen = cellPenFor(glyphPosition);
+         if (!clustersPopulated)
+             stepLegacyPen(glyphPosition);
++        auto const startsCluster = currentCluster != glyphPosition.cluster;
++        if (startsCluster)
++        {
++            currentCluster = glyphPosition.cluster;
++            baseInkLeft = cellPen.x;
++            baseInkWidth = cellWidth * advanceScale;
++            baseInkTop = baseInkBottom = 0;
++            clusterCellBottom = cellPen.y;
++        }
+ 
+         if (auto const* attributes = ensureRasterizedIfDirectMapped(glyphPosition.glyph))
+         {
+             auto const attributesCopy = adjustTileAttributesForLineFlags(lineFlags, *attributes);
+             auto pen1 = applyGlyphPositionToPen(cellPen, attributesCopy, glyphPosition);
++            placeRelativeToBase(pen1, glyphPosition, attributesCopy, startsCluster);
+             pen1 = adjustPenForLineFlags(lineFlags,
+                                          _gridMetrics,
+                                          unbox<int>(attributes->bitmapSize.height),
+@@ -747,6 +803,7 @@ void TextRenderer::renderTextGroup(std::u32string_view codepoints,
+         {
+             auto const attributesCopy = adjustTileAttributesForLineFlags(lineFlags, *attributes);
+             auto pen1 = applyGlyphPositionToPen(cellPen, attributesCopy, glyphPosition);
++            placeRelativeToBase(pen1, glyphPosition, attributesCopy, startsCluster);
+             pen1 = adjustPenForLineFlags(lineFlags,
+                                          _gridMetrics,
+                                          unbox<int>(attributes->bitmapSize.height),
+-- 
+2.43.0
+

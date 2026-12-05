@@ -1,0 +1,217 @@
+From 2088cdffc4babd8971ab292b6e0444f518e9f4ac Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 19:02:24 +0000
+Subject: [PATCH 79/82] feat(macos): start Contour.app through a launcher that
+ shares GCC's libstdc++
+
+The app bundle had no wrapper: Finder and the Dock start
+Contents/MacOS/contour directly, so 10.6's frameworks load the system
+libstdc++ beside GCC's and dyld binds some of the app's weak C++
+symbols into the wrong one (the render test driver: SIGBUS in
+~basic_ofstream; the app: ~15 "pointer being freed was not allocated"
+per start). Only ${prefix}/bin/contour had the MacPorts DYLD wrapper.
+
+When built with GCC, CMake now reads the install name of the
+libstdc++.6.dylib the compiler links (otool -D on -print-file-name;
+/opt/local/lib/libgcc under MacPorts), caches its directory as
+CONTOUR_MACOS_GCC_RUNTIME_DIR (empty = no launcher), writes
+Contents/MacOS/contour-launcher from packaging/contour-launcher.in and
+names it CFBundleExecutable through packaging/Info.plist.in (CMake's
+template, otherwise unchanged). The launcher saves the incoming
+DYLD_LIBRARY_PATH for the shell (TerminalSession restores it), prepends
+that directory and execs the real binary: same process, name and bundle.
+
+make-standalone-app.sh finds the Mach-O behind an existing launcher and
+rewrites the launcher to the bundled Contents/Frameworks/libgcc.
+
+Verified on a 10.6.8 G5: the app started like Finder does prints no
+malloc errors, its shell gets no DYLD_LIBRARY_PATH; the standalone copy
+(18 libraries, 16 MB) loads one libstdc++ and nothing from /opt/local,
+and runs on a G4 Mac mini.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ CMakeLists.txt                                |  1 +
+ docs/macos-standalone-bundle.md               | 12 ++++--
+ src/contour_macos/CMakeLists.txt              | 37 ++++++++++++++++++-
+ src/contour_macos/packaging/Info.plist.in     | 34 +++++++++++++++++
+ .../packaging/contour-launcher.in             |  5 +++
+ .../packaging/make-standalone-app.sh          | 13 ++++++-
+ 6 files changed, 97 insertions(+), 5 deletions(-)
+ create mode 100644 src/contour_macos/packaging/Info.plist.in
+ create mode 100644 src/contour_macos/packaging/contour-launcher.in
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9be8ec3e7..b86c7dae7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -359,6 +359,7 @@ macro(ContourConfigurationSummary)
+                 message(STATUS "  Frontend ObjC++ compiler:                         default OBJCXX (-std=${CONTOUR_MACOS_OBJCXX_STD}; GCC: -fno-optimize-sibling-calls)")
+             endif()
+             message(STATUS "  Build Contour.app (dock icon):                     ${CONTOUR_MACOS_BUNDLE}")
++            message(STATUS "  App launcher DYLD_LIBRARY_PATH (GCC runtime):     ${CONTOUR_MACOS_GCC_RUNTIME_DIR}")
+         endif()
+     endif()
+     message(STATUS "Build contour using mimalloc:                       ${CONTOUR_BUILD_WITH_MIMALLOC}")
+diff --git a/docs/macos-standalone-bundle.md b/docs/macos-standalone-bundle.md
+index 4684465b0..1acf4d403 100644
+--- a/docs/macos-standalone-bundle.md
++++ b/docs/macos-standalone-bundle.md
+@@ -45,9 +45,15 @@ about fifteen `malloc: *** error for object ...: pointer being freed was not all
+ `libstdc++.6.dylib` from there too, only one runtime is loaded, and both symptoms are gone. This is
+ what the MacPorts wrapper `${prefix}/bin/contour` (`DYLD_LIBRARY_PATH=${prefix}/lib/libgcc`) does.
+ 
+-So when the bundle carries a GCC runtime (libraries that came from a `.../libgcc/` directory), the
+-script keeps them apart in `Contents/Frameworks/libgcc/` and makes `Contents/MacOS/contour-launcher`
+-the bundle's `CFBundleExecutable`: a shell script that saves the incoming `DYLD_LIBRARY_PATH` in
++The app bundle the build produces (`CONTOUR_MACOS_BUNDLE`) already starts this way when built with
++GCC: CMake reads the install name of the `libstdc++.6.dylib` the compiler links (`otool -D` on
++`-print-file-name`, e.g. `/opt/local/lib/libgcc` under MacPorts), caches its directory as
++`CONTOUR_MACOS_GCC_RUNTIME_DIR` (set it empty to opt out), writes `Contents/MacOS/contour-launcher`
++from `packaging/contour-launcher.in` and names it `CFBundleExecutable` (`packaging/Info.plist.in`).
++
++When the standalone bundle carries a GCC runtime (libraries that came from a `.../libgcc/` directory),
++the script keeps them apart in `Contents/Frameworks/libgcc/` and rewrites
++`Contents/MacOS/contour-launcher` (or creates it) to point there: a shell script that saves the incoming `DYLD_LIBRARY_PATH` in
+ `CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH`, puts `Contents/Frameworks/libgcc` in front, and `exec`s
+ the real `Contents/MacOS/contour` (same process, same name, same bundle). Only the GCC runtime goes on
+ the path, not the other bundled libraries: dyld matches `DYLD_LIBRARY_PATH` by file name, and a
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index f51cdb34d..3d73b28c0 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -213,6 +213,28 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+     # CONTOUR_MACOS_BUNDLE builds a real Contour.app (dock icon + Finder/`open` launch, no parent
+     # terminal) whose runtime deps resolve via MacPorts, as for the plain binary. A self-contained
+     # copy for distribution is made from it afterwards by packaging/make-standalone-app.sh.
++    # A GCC-built app loads GCC's libstdc++ next to the one 10.6's frameworks link, and dyld then binds
++    # some of the app's weak C++ symbols into the wrong one (crashes, "pointer being freed was not
++    # allocated"). The bundle therefore starts through a launcher that puts GCC's runtime directory on
++    # DYLD_LIBRARY_PATH, so the frameworks get GCC's libstdc++ too. The directory is the one the app
++    # will reference: the install name of the libstdc++ this compiler links. See
++    # docs/macos-standalone-bundle.md.
++    if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT DEFINED CONTOUR_MACOS_GCC_RUNTIME_DIR)
++        set(_gcc_runtime_dir "")
++        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=libstdc++.6.dylib
++                        OUTPUT_VARIABLE _libstdcxx OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
++        if(IS_ABSOLUTE "${_libstdcxx}" AND EXISTS "${_libstdcxx}")
++            execute_process(COMMAND otool -D "${_libstdcxx}"
++                            OUTPUT_VARIABLE _libstdcxx_id OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
++            string(REGEX REPLACE "^[^\n]*\n" "" _libstdcxx_id "${_libstdcxx_id}")
++            if(IS_ABSOLUTE "${_libstdcxx_id}" AND NOT _libstdcxx_id MATCHES "^/usr/lib/")
++                get_filename_component(_gcc_runtime_dir "${_libstdcxx_id}" DIRECTORY)
++            endif()
++        endif()
++        set(CONTOUR_MACOS_GCC_RUNTIME_DIR "${_gcc_runtime_dir}" CACHE PATH
++            "Directory the Contour.app launcher puts on DYLD_LIBRARY_PATH (GCC's runtime). Empty = no launcher.")
++    endif()
++
+     if(CONTOUR_MACOS_BUNDLE)
+         # --- Contour.app with a Finder/dock icon. ---
+         # Dock/Finder icon: reuse contour's existing multi-resolution .icns. Adding it as a bundle
+@@ -228,7 +250,20 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+             MACOSX_BUNDLE_GUI_IDENTIFIER "org.contourterminal.Contour"
+             MACOSX_BUNDLE_BUNDLE_VERSION "${CONTOUR_VERSION_STRING}"
+             MACOSX_BUNDLE_SHORT_VERSION_STRING "${CONTOUR_VERSION}"
+-            MACOSX_BUNDLE_ICON_FILE "contour-logo.icns")
++            MACOSX_BUNDLE_ICON_FILE "contour-logo.icns"
++            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Info.plist.in")
++
++        if(CONTOUR_MACOS_GCC_RUNTIME_DIR)
++            set(CONTOUR_MACOS_BUNDLE_EXECUTABLE "contour-launcher")
++            configure_file(packaging/contour-launcher.in "${CMAKE_CURRENT_BINARY_DIR}/contour-launcher" @ONLY)
++            add_custom_command(TARGET contour POST_BUILD
++                COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_BINARY_DIR}/contour-launcher"
++                        "$<TARGET_BUNDLE_CONTENT_DIR:contour>/MacOS/contour-launcher"
++                COMMAND chmod 755 "$<TARGET_BUNDLE_CONTENT_DIR:contour>/MacOS/contour-launcher"
++                VERBATIM)
++        else()
++            set(CONTOUR_MACOS_BUNDLE_EXECUTABLE "contour")
++        endif()
+ 
+         install(TARGETS contour BUNDLE DESTINATION ".")
+     else()
+diff --git a/src/contour_macos/packaging/Info.plist.in b/src/contour_macos/packaging/Info.plist.in
+new file mode 100644
+index 000000000..ac6012b21
+--- /dev/null
++++ b/src/contour_macos/packaging/Info.plist.in
+@@ -0,0 +1,34 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>CFBundleDevelopmentRegion</key>
++	<string>English</string>
++	<key>CFBundleExecutable</key>
++	<string>${CONTOUR_MACOS_BUNDLE_EXECUTABLE}</string>
++	<key>CFBundleGetInfoString</key>
++	<string>${MACOSX_BUNDLE_INFO_STRING}</string>
++	<key>CFBundleIconFile</key>
++	<string>${MACOSX_BUNDLE_ICON_FILE}</string>
++	<key>CFBundleIdentifier</key>
++	<string>${MACOSX_BUNDLE_GUI_IDENTIFIER}</string>
++	<key>CFBundleInfoDictionaryVersion</key>
++	<string>6.0</string>
++	<key>CFBundleLongVersionString</key>
++	<string>${MACOSX_BUNDLE_LONG_VERSION_STRING}</string>
++	<key>CFBundleName</key>
++	<string>${MACOSX_BUNDLE_BUNDLE_NAME}</string>
++	<key>CFBundlePackageType</key>
++	<string>APPL</string>
++	<key>CFBundleShortVersionString</key>
++	<string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
++	<key>CFBundleSignature</key>
++	<string>????</string>
++	<key>CFBundleVersion</key>
++	<string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
++	<key>CSResourcesFileMapped</key>
++	<true/>
++	<key>NSHumanReadableCopyright</key>
++	<string>${MACOSX_BUNDLE_COPYRIGHT}</string>
++</dict>
++</plist>
+diff --git a/src/contour_macos/packaging/contour-launcher.in b/src/contour_macos/packaging/contour-launcher.in
+new file mode 100644
+index 000000000..06f0e5d1f
+--- /dev/null
++++ b/src/contour_macos/packaging/contour-launcher.in
+@@ -0,0 +1,5 @@
++#!/bin/sh
++here=$(cd "$(dirname "$0")" && pwd)
++export CONTOUR_LAUNCHER_SAVED_DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH-}"
++export DYLD_LIBRARY_PATH="@CONTOUR_MACOS_GCC_RUNTIME_DIR@${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
++exec "$here/contour" "$@"
+diff --git a/src/contour_macos/packaging/make-standalone-app.sh b/src/contour_macos/packaging/make-standalone-app.sh
+index 86b9a69f9..b2489ec32 100755
+--- a/src/contour_macos/packaging/make-standalone-app.sh
++++ b/src/contour_macos/packaging/make-standalone-app.sh
+@@ -34,9 +34,17 @@ rm -rf "$app"
+ ditto "$source_app" "$app"
+ 
+ plist="$app/Contents/Info.plist"
+-executable_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
++bundle_executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist")
+ version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null || echo unknown)
++executable_name=$bundle_executable
++if [ "$(head -c 2 "$app/Contents/MacOS/$bundle_executable")" = "#!" ]; then
++    executable_name=${bundle_executable%-launcher}
++fi
+ executable="$app/Contents/MacOS/$executable_name"
++if [ ! -f "$executable" ] || [ "$(head -c 2 "$executable")" = "#!" ]; then
++    echo "error: cannot find the app's Mach-O executable (CFBundleExecutable is $bundle_executable)" >&2
++    exit 2
++fi
+ frameworks="$app/Contents/Frameworks"
+ reference_base="@executable_path/../Frameworks"
+ mkdir -p "$frameworks"
+@@ -152,6 +160,9 @@ LAUNCHER
+     chmod 755 "$app/Contents/MacOS/$launcher_name"
+     /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $launcher_name" "$plist"
+     echo "Launcher: Contents/MacOS/$launcher_name puts Contents/Frameworks/libgcc first on DYLD_LIBRARY_PATH"
++elif [ "$bundle_executable" != "$executable_name" ]; then
++    rm -f "$app/Contents/MacOS/$bundle_executable"
++    /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $executable_name" "$plist"
+ fi
+ 
+ status=0

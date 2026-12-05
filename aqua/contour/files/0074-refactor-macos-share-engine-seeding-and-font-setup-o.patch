@@ -1,0 +1,525 @@
+From cad07ad6190989d800b92d5d2ba6c934cc0cfa0a Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 4 Dec 2026 16:48:54 +0000
+Subject: [PATCH 74/82] refactor(macos): share engine seeding and font setup
+ outside TerminalSession
+
+The terminal settings, the font descriptions and the engine seeding
+a frontend must do (palette, ImageIO image decoder, zlib inflater for kitty
+o=z, word delimiters, cell pixel size) lived inside TerminalSession's
+constructor and bridge_create(). A headless test driver needs the exact
+same setup, and a second copy is how the "engine-seed trap" happens: one
+place learns a new seeding requirement, the other does not.
+
+Moved verbatim into EngineSetup.{h,cpp}: makeTerminalSettings(),
+makeFontDescriptions(family, size, dpi), seedTerminal(terminal, palette,
+cellPixelSize), with decodePngViaImageIO()/inflateZlib() as its private
+helpers. TerminalSession and bridge_create() call them; behaviour is
+unchanged except that the palette, decoder, inflater and word delimiters
+are now set after the renderer's applyResize() instead of before it,
+which nothing in between reads.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt      |   2 +
+ src/contour_macos/EngineSetup.cpp     | 196 ++++++++++++++++++++++++++
+ src/contour_macos/EngineSetup.h       |  26 ++++
+ src/contour_macos/SessionBridge.cpp   |  20 +--
+ src/contour_macos/TerminalSession.cpp | 152 +-------------------
+ 5 files changed, 229 insertions(+), 167 deletions(-)
+ create mode 100644 src/contour_macos/EngineSetup.cpp
+ create mode 100644 src/contour_macos/EngineSetup.h
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 7c8f01cc4..6a0b33b2d 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -6,6 +6,7 @@
+ # so it can be built and verified on any platform.
+ 
+ set(_header_files
++    EngineSetup.h
+     GLBaseline.h
+     PixelBuffer.h
+     SessionBridge.h
+@@ -16,6 +17,7 @@ set(_header_files
+ )
+ 
+ set(_source_files
++    EngineSetup.cpp
+     SessionBridge.cpp
+     SoftwareRenderTarget.cpp
+     TerminalSession.cpp
+diff --git a/src/contour_macos/EngineSetup.cpp b/src/contour_macos/EngineSetup.cpp
+new file mode 100644
+index 000000000..fbc1be712
+--- /dev/null
++++ b/src/contour_macos/EngineSetup.cpp
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: Apache-2.0
++#include <contour_macos/EngineSetup.h>
++
++#include <ApplicationServices/ApplicationServices.h>
++
++#include <zlib.h>
++
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <utility>
++
++namespace contour_macos
++{
++
++namespace
++{
++    /// Decodes a PNG (or any format ImageIO recognizes) into tightly-packed straight-alpha RGBA8,
++    /// using ImageIO/CoreGraphics. This is the decoder the engine's PNG image path (GIP, iTerm2 OSC
++    /// 1337) calls; without it those protocols cannot show PNG payloads. The Qt frontend uses QImage
++    /// for the same purpose — here we use the platform-native codec, which needs no extra dependency.
++    [[nodiscard]] std::optional<vtbackend::Image::Data> decodePngViaImageIO(
++        vtbackend::ImageFormat format, std::span<uint8_t const> data, vtbackend::ImageSize& size)
++    {
++        // ImageIO (CGImageSource) sniffs the container from the data itself and decodes PNG, JPEG,
++        // GIF, TIFF, BMP, ... so we do NOT gate on `format`: the engine always passes PNG for this
++        // callback, but an iTerm2 sender may inline a JPEG. Decoding whatever ImageIO recognizes is
++        // both correct and strictly more capable than honoring the (advisory) format hint.
++        (void) format;
++
++        CFDataRef cfData = CFDataCreateWithBytesNoCopy(
++            nullptr, data.data(), static_cast<CFIndex>(data.size()), kCFAllocatorNull);
++        if (!cfData)
++            return std::nullopt;
++
++        CGImageSourceRef source = CGImageSourceCreateWithData(cfData, nullptr);
++        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
++
++        std::optional<vtbackend::Image::Data> result;
++        if (image)
++        {
++            auto const w = static_cast<size_t>(CGImageGetWidth(image));
++            auto const h = static_cast<size_t>(CGImageGetHeight(image));
++            if (w != 0 && h != 0)
++            {
++                // Draw into a known RGBA8, top-left-origin buffer regardless of the source's color
++                // space / bit depth / orientation. CoreGraphics bitmap contexts only offer
++                // premultiplied alpha on 10.6 (straight alpha-last is unsupported for drawing); the
++                // renderer blits image textures verbatim, so this is exact for opaque images and only
++                // differs at the translucent edges of alpha PNGs — an acceptable minor fidelity gap.
++                // Cast each flag to uint32_t before OR-ing to avoid the deprecated enum-enum
++                // conversion, matching the CGBitmapContext usage in the view.
++                vtbackend::Image::Data pixels(w * h * 4, 0);
++                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
++                uint32_t const bitmapInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedLast)
++                                            | static_cast<uint32_t>(kCGBitmapByteOrderDefault);
++                CGContextRef ctx = CGBitmapContextCreate(pixels.data(), w, h, 8, w * 4, cs, bitmapInfo);
++                if (ctx)
++                {
++                    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat) w, (CGFloat) h), image);
++                    CGContextRelease(ctx);
++                    size = vtbackend::ImageSize { vtbackend::Width::cast_from(w),
++                                                  vtbackend::Height::cast_from(h) };
++                    result = std::move(pixels);
++                }
++                CGColorSpaceRelease(cs);
++            }
++            CGImageRelease(image);
++        }
++        if (source)
++            CFRelease(source);
++        CFRelease(cfData);
++        return result;
++    }
++
++    /// Inflates a raw zlib-deflate stream, for kitty graphics `o=z` payloads. `kitten icat` -- the
++    /// protocol's reference client -- deflates its raw pixel payloads by default, so without this the
++    /// engine answers ENOTSUP where kitty renders. The engine re-checks the inflated size against the
++    /// declared image dimensions once this returns and caps the compressed input, so the only ceiling
++    /// enforced here is a decompression-bomb guard.
++    [[nodiscard]] std::optional<vtbackend::Image::Data> inflateZlib(std::span<uint8_t const> data)
++    {
++        z_stream stream {};
++        if (inflateInit(&stream) != Z_OK)
++            return std::nullopt;
++
++        stream.next_in = const_cast<Bytef*>(reinterpret_cast<Bytef const*>(data.data()));
++        stream.avail_in = static_cast<uInt>(data.size());
++
++        // The output size is not known up front (the wire states only the final pixel dimensions), so
++        // stream through a growing buffer 64 KiB at a time until Z_STREAM_END. Cap the total against a
++        // deflate bomb: the engine's dimension check runs only after inflation completes.
++        constexpr size_t chunkSize = 64 * 1024;
++        constexpr size_t maxInflatedSize = static_cast<size_t>(512) * 1024 * 1024;
++        vtbackend::Image::Data out;
++        int status = Z_OK;
++        do
++        {
++            auto const oldSize = out.size();
++            if (oldSize + chunkSize > maxInflatedSize)
++            {
++                inflateEnd(&stream);
++                return std::nullopt;
++            }
++            out.resize(oldSize + chunkSize);
++            stream.next_out = reinterpret_cast<Bytef*>(out.data() + oldSize);
++            stream.avail_out = static_cast<uInt>(chunkSize);
++
++            status = inflate(&stream, Z_NO_FLUSH);
++            if (status != Z_OK && status != Z_STREAM_END)
++            {
++                inflateEnd(&stream);
++                return std::nullopt;
++            }
++            out.resize(oldSize + (chunkSize - stream.avail_out));
++        } while (status != Z_STREAM_END);
++
++        inflateEnd(&stream);
++        return out;
++    }
++} // namespace
++
++vtbackend::Settings makeTerminalSettings(vtbackend::PageSize pageSize)
++{
++    auto settings = vtbackend::Settings {};
++    settings.pageSize = pageSize;
++    settings.historyLimits = vtbackend::HistoryLimits::plain(vtbackend::LineCount(1000));
++    settings.ptyReadBufferSize = 16384;
++    settings.goodImageProtocol = true;
++    settings.allowClipboardRead = true;
++    // No cursor motion animation: we redraw on demand (not continuously), so an animated
++    // cursor would be stuck mid-flight — drawn at the interpolated position as an opaque
++    // block that hides the character under it. With a zero duration the cursor is always
++    // "settled" (animationProgress == 1), so it renders via cell-color inversion at the
++    // correct position and the character under it stays visible.
++    settings.cursorMotionAnimationDuration = std::chrono::milliseconds { 0 };
++    return settings;
++}
++
++vtrasterizer::FontDescriptions makeFontDescriptions(std::string const& family, double sizePt, int dpiX, int dpiY)
++{
++    auto fonts = vtrasterizer::FontDescriptions {};
++    fonts.dpi = text::DPI { dpiX, dpiY };
++    fonts.size = text::FontSize { sizePt };
++    // render_mode has no default initializer, so it value-initializes to enum value 0 = `bitmap`
++    // (1-bit monochrome, no anti-aliasing) — glyphs come out aliased. The Qt frontend defaults to
++    // `gray`; do the same. gray (grayscale AA) is the right pick here: lcd/light are subpixel modes
++    // for LCD panels, and FreeType's LCD filter is often not built in on this toolchain anyway.
++    fonts.renderMode = text::RenderMode::Gray;
++    for (text::FontDescription* fd: { &fonts.regular, &fonts.bold, &fonts.italic, &fonts.boldItalic })
++    {
++        fd->familyName = family;
++        fd->spacing = text::FontSpacing::Mono;
++    }
++    fonts.bold.weight = text::FontWeight::Bold;
++    fonts.italic.slant = text::FontSlant::Italic;
++    fonts.boldItalic.weight = text::FontWeight::Bold;
++    fonts.boldItalic.slant = text::FontSlant::Italic;
++    return fonts;
++}
++
++void seedTerminal(vtbackend::Terminal& terminal,
++                  vtbackend::ColorPalette const& palette,
++                  vtbackend::ImageSize cellPixelSize)
++{
++    // Apply the theme palette to the terminal too (the renderer got it via its ctor). setColorPalette
++    // updates the live palette; also make it the default so a palette-reset (RIS/DECSTR) returns here.
++    terminal.setColorPalette(palette);
++    terminal.resetColorPalette(palette);
++
++    // Inject the PNG decoder the engine's image protocols (GIP, iTerm2 OSC 1337) call; without it
++    // decodePng() no-ops and PNG inline images are silently dropped.
++    terminal.setImageDecoder(&decodePngViaImageIO);
++
++    // Inject the zlib inflater for kitty graphics `o=z` payloads; without it the engine answers
++    // ENOTSUP where kitty renders (kitten icat compresses its payloads by default).
++    terminal.setInflate(&inflateZlib);
++
++    // setWordDelimiters() is what actually assigns the selection helper's `wordDelimited`
++    // std::function; without calling it, mouse selection invokes an empty std::function and
++    // throws std::bad_function_call. Seed with the usual terminal word-boundary set.
++    terminal.setWordDelimiters(" /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?│");
++    terminal.setExtendedWordDelimiters(" /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?");
++
++    // The engine needs the pixel size of a single cell to place pixel-addressed images (sixel,
++    // the good-image protocol). Screen::sixelImage() derives the image's grid height as
++    // ceil(imageHeightPx / cellPixelSize().height); if cell height is left at its default 0 the
++    // division yields an astronomically large line count and renderImage() then tries to scroll
++    // that many lines through the scrollback — a hard "freeze" on the first sixel. The Qt frontend
++    // sets this from its display layout; here the renderer's grid metrics are the authoritative
++    // cell size.
++    terminal.setCellPixelSize(cellPixelSize);
++}
++
++} // namespace contour_macos
+diff --git a/src/contour_macos/EngineSetup.h b/src/contour_macos/EngineSetup.h
+new file mode 100644
+index 000000000..1700d8996
+--- /dev/null
++++ b/src/contour_macos/EngineSetup.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <vtbackend/core/ColorPalette.hpp>
++#include <vtbackend/screen/Settings.hpp>
++#include <vtbackend/screen/Terminal.hpp>
++
++#include <vtrasterizer/FontDescriptions.hpp>
++
++#include <string>
++
++namespace contour_macos
++{
++
++[[nodiscard]] vtbackend::Settings makeTerminalSettings(vtbackend::PageSize pageSize);
++
++[[nodiscard]] vtrasterizer::FontDescriptions makeFontDescriptions(std::string const& family,
++                                                                  double sizePt,
++                                                                  int dpiX,
++                                                                  int dpiY);
++
++void seedTerminal(vtbackend::Terminal& terminal,
++                  vtbackend::ColorPalette const& palette,
++                  vtbackend::ImageSize cellPixelSize);
++
++} // namespace contour_macos
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index 10824e2b6..d2b7b195a 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -3,6 +3,7 @@
+ // Engine side of the AppKit bridge. Compiled as ordinary C++ (never ObjC++), so it may
+ // freely include the engine headers that use `id` as an identifier.
+ 
++#include <contour_macos/EngineSetup.h>
+ #include <contour_macos/SessionBridge.h>
+ #include <contour_macos/Themes.h>
+ #include <contour_macos/TerminalSession.h>
+@@ -77,24 +78,7 @@ TerminalSession* bridge_create(int widthPx,
+                                BridgeSshConfig const& ssh,
+                                char const* shellOverride)
+ {
+-    auto fonts = vtrasterizer::FontDescriptions {};
+-    fonts.dpi = text::DPI { font.dpiX, font.dpiY };
+-    fonts.size = text::FontSize { font.sizePt };
+-    // render_mode has no default initializer, so it value-initializes to enum value 0 = `bitmap`
+-    // (1-bit monochrome, no anti-aliasing) — glyphs come out aliased. The Qt frontend defaults to
+-    // `gray`; do the same. gray (grayscale AA) is the right pick here: lcd/light are subpixel modes
+-    // for LCD panels, and FreeType's LCD filter is often not built in on this toolchain anyway.
+-    fonts.renderMode = text::RenderMode::Gray;
+-    std::string const family = font.family ? font.family : "Menlo";
+-    for (text::FontDescription* fd: { &fonts.regular, &fonts.bold, &fonts.italic, &fonts.boldItalic })
+-    {
+-        fd->familyName = family;
+-        fd->spacing = text::FontSpacing::Mono;
+-    }
+-    fonts.bold.weight = text::FontWeight::Bold;
+-    fonts.italic.slant = text::FontSlant::Italic;
+-    fonts.boldItalic.weight = text::FontWeight::Bold;
+-    fonts.boldItalic.slant = text::FontSlant::Italic;
++    auto fonts = makeFontDescriptions(font.family ? font.family : "Menlo", font.sizePt, font.dpiX, font.dpiY);
+ 
+     auto const surfaceSize = ImageSize { vtbackend::Width::cast_from(widthPx),
+                                          vtbackend::Height::cast_from(heightPx) };
+diff --git a/src/contour_macos/TerminalSession.cpp b/src/contour_macos/TerminalSession.cpp
+index e3d09336b..459fbb283 100644
+--- a/src/contour_macos/TerminalSession.cpp
++++ b/src/contour_macos/TerminalSession.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: Apache-2.0
++#include <contour_macos/EngineSetup.h>
+ #include <contour_macos/TerminalSession.h>
+ 
+ #include <vtbackend/screen/Settings.hpp>
+@@ -17,7 +18,6 @@
+ #include <ApplicationServices/ApplicationServices.h>
+ 
+ // zlib (system libz on macOS, incl. 10.6/PPC) for inflating kitty graphics `o=z` payloads.
+-#include <zlib.h>
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -38,23 +38,6 @@ namespace
+ {
+     constexpr int PageMarginPx = 2;
+ 
+-    [[nodiscard]] vtbackend::Settings makeSettings(vtbackend::PageSize pageSize)
+-    {
+-        auto settings = vtbackend::Settings {};
+-        settings.pageSize = pageSize;
+-        settings.historyLimits = vtbackend::HistoryLimits::plain(vtbackend::LineCount(1000));
+-        settings.ptyReadBufferSize = 16384;
+-        settings.goodImageProtocol = true;
+-        settings.allowClipboardRead = true;
+-        // No cursor motion animation: we redraw on demand (not continuously), so an animated
+-        // cursor would be stuck mid-flight — drawn at the interpolated position as an opaque
+-        // block that hides the character under it. With a zero duration the cursor is always
+-        // "settled" (animationProgress == 1), so it renders via cell-color inversion at the
+-        // correct position and the character under it stays visible.
+-        settings.cursorMotionAnimationDuration = std::chrono::milliseconds { 0 };
+-        return settings;
+-    }
+-
+     [[nodiscard]] bool isEnvironmentSet(char const* name)
+     {
+         auto const* value = std::getenv(name);
+@@ -150,109 +133,6 @@ namespace
+     [[nodiscard]] uint32_t widthOf(ImageSize s) noexcept { return static_cast<uint32_t>(unbox(s.width)); }
+     [[nodiscard]] uint32_t heightOf(ImageSize s) noexcept { return static_cast<uint32_t>(unbox(s.height)); }
+ 
+-    /// Decodes a PNG (or any format ImageIO recognizes) into tightly-packed straight-alpha RGBA8,
+-    /// using ImageIO/CoreGraphics. This is the decoder the engine's PNG image path (GIP, iTerm2 OSC
+-    /// 1337) calls; without it those protocols cannot show PNG payloads. The Qt frontend uses QImage
+-    /// for the same purpose — here we use the platform-native codec, which needs no extra dependency.
+-    [[nodiscard]] std::optional<vtbackend::Image::Data> decodePngViaImageIO(
+-        vtbackend::ImageFormat format, std::span<uint8_t const> data, vtbackend::ImageSize& size)
+-    {
+-        // ImageIO (CGImageSource) sniffs the container from the data itself and decodes PNG, JPEG,
+-        // GIF, TIFF, BMP, ... so we do NOT gate on `format`: the engine always passes PNG for this
+-        // callback, but an iTerm2 sender may inline a JPEG. Decoding whatever ImageIO recognizes is
+-        // both correct and strictly more capable than honoring the (advisory) format hint.
+-        (void) format;
+-
+-        CFDataRef cfData = CFDataCreateWithBytesNoCopy(
+-            nullptr, data.data(), static_cast<CFIndex>(data.size()), kCFAllocatorNull);
+-        if (!cfData)
+-            return std::nullopt;
+-
+-        CGImageSourceRef source = CGImageSourceCreateWithData(cfData, nullptr);
+-        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+-
+-        std::optional<vtbackend::Image::Data> result;
+-        if (image)
+-        {
+-            auto const w = static_cast<size_t>(CGImageGetWidth(image));
+-            auto const h = static_cast<size_t>(CGImageGetHeight(image));
+-            if (w != 0 && h != 0)
+-            {
+-                // Draw into a known RGBA8, top-left-origin buffer regardless of the source's color
+-                // space / bit depth / orientation. CoreGraphics bitmap contexts only offer
+-                // premultiplied alpha on 10.6 (straight alpha-last is unsupported for drawing); the
+-                // renderer blits image textures verbatim, so this is exact for opaque images and only
+-                // differs at the translucent edges of alpha PNGs — an acceptable minor fidelity gap.
+-                // Cast each flag to uint32_t before OR-ing to avoid the deprecated enum-enum
+-                // conversion, matching the CGBitmapContext usage in the view.
+-                vtbackend::Image::Data pixels(w * h * 4, 0);
+-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+-                uint32_t const bitmapInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedLast)
+-                                            | static_cast<uint32_t>(kCGBitmapByteOrderDefault);
+-                CGContextRef ctx = CGBitmapContextCreate(pixels.data(), w, h, 8, w * 4, cs, bitmapInfo);
+-                if (ctx)
+-                {
+-                    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat) w, (CGFloat) h), image);
+-                    CGContextRelease(ctx);
+-                    size = vtbackend::ImageSize { vtbackend::Width::cast_from(w),
+-                                                  vtbackend::Height::cast_from(h) };
+-                    result = std::move(pixels);
+-                }
+-                CGColorSpaceRelease(cs);
+-            }
+-            CGImageRelease(image);
+-        }
+-        if (source)
+-            CFRelease(source);
+-        CFRelease(cfData);
+-        return result;
+-    }
+-
+-    /// Inflates a raw zlib-deflate stream, for kitty graphics `o=z` payloads. `kitten icat` -- the
+-    /// protocol's reference client -- deflates its raw pixel payloads by default, so without this the
+-    /// engine answers ENOTSUP where kitty renders. The engine re-checks the inflated size against the
+-    /// declared image dimensions once this returns and caps the compressed input, so the only ceiling
+-    /// enforced here is a decompression-bomb guard.
+-    [[nodiscard]] std::optional<vtbackend::Image::Data> inflateZlib(std::span<uint8_t const> data)
+-    {
+-        z_stream stream {};
+-        if (inflateInit(&stream) != Z_OK)
+-            return std::nullopt;
+-
+-        stream.next_in = const_cast<Bytef*>(reinterpret_cast<Bytef const*>(data.data()));
+-        stream.avail_in = static_cast<uInt>(data.size());
+-
+-        // The output size is not known up front (the wire states only the final pixel dimensions), so
+-        // stream through a growing buffer 64 KiB at a time until Z_STREAM_END. Cap the total against a
+-        // deflate bomb: the engine's dimension check runs only after inflation completes.
+-        constexpr size_t chunkSize = 64 * 1024;
+-        constexpr size_t maxInflatedSize = static_cast<size_t>(512) * 1024 * 1024;
+-        vtbackend::Image::Data out;
+-        int status = Z_OK;
+-        do
+-        {
+-            auto const oldSize = out.size();
+-            if (oldSize + chunkSize > maxInflatedSize)
+-            {
+-                inflateEnd(&stream);
+-                return std::nullopt;
+-            }
+-            out.resize(oldSize + chunkSize);
+-            stream.next_out = reinterpret_cast<Bytef*>(out.data() + oldSize);
+-            stream.avail_out = static_cast<uInt>(chunkSize);
+-
+-            status = inflate(&stream, Z_NO_FLUSH);
+-            if (status != Z_OK && status != Z_STREAM_END)
+-            {
+-                inflateEnd(&stream);
+-                return std::nullopt;
+-            }
+-            out.resize(oldSize + (chunkSize - stream.avail_out));
+-        } while (status != Z_STREAM_END);
+-
+-        inflateEnd(&stream);
+-        return out;
+-    }
+ } // namespace
+ 
+ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+@@ -319,31 +199,12 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+         core::defaultEnvironment(),
+         core::platform::NativeFileSystem::instance(),
+         makePty(_pageSize, ssh, shellOverride, _callbacks.verifySshHostkey),
+-        makeSettings(_pageSize),
++        makeTerminalSettings(_pageSize),
+         // No status-line {Command} items: this frontend shows no indicator status line.
+         std::nullopt,
+         vtbackend::TerminalClocks::system(),
+         vtbackend::randomSemanticBlockTokens());
+ 
+-    // Apply the theme palette to the terminal too (the renderer got it via its ctor). setColorPalette
+-    // updates the live palette; also make it the default so a palette-reset (RIS/DECSTR) returns here.
+-    _terminal->setColorPalette(colorPalette);
+-    _terminal->resetColorPalette(colorPalette);
+-
+-    // Inject the PNG decoder the engine's image protocols (GIP, iTerm2 OSC 1337) call; without it
+-    // decodePng() no-ops and PNG inline images are silently dropped.
+-    _terminal->setImageDecoder(&decodePngViaImageIO);
+-
+-    // Inject the zlib inflater for kitty graphics `o=z` payloads; without it the engine answers
+-    // ENOTSUP where kitty renders (kitten icat compresses its payloads by default).
+-    _terminal->setInflate(&inflateZlib);
+-
+-    // setWordDelimiters() is what actually assigns the selection helper's `wordDelimited`
+-    // std::function; without calling it, mouse selection invokes an empty std::function and
+-    // throws std::bad_function_call. Seed with the usual terminal word-boundary set.
+-    _terminal->setWordDelimiters(" /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?│");
+-    _terminal->setExtendedWordDelimiters(" /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?");
+-
+     // The engine only learns the working directory from OSC 7 (which shells emit after their first
+     // prompt), so it is empty at startup. Seed it with the directory the shell was spawned in so the
+     // window has a meaningful title immediately; OSC 7 updates take over once the shell reports one.
+@@ -353,14 +214,7 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+     _renderer.applyResize(
+         surfaceSize, _pageSize, vtrasterizer::PageMargin { PageMarginPx, PageMarginPx, PageMarginPx });
+ 
+-    // The engine needs the pixel size of a single cell to place pixel-addressed images (sixel,
+-    // the good-image protocol). Screen::sixelImage() derives the image's grid height as
+-    // ceil(imageHeightPx / cellPixelSize().height); if cell height is left at its default 0 the
+-    // division yields an astronomically large line count and renderImage() then tries to scroll
+-    // that many lines through the scrollback — a hard "freeze" on the first sixel. The Qt frontend
+-    // sets this from its display layout; here the renderer's grid metrics are the authoritative
+-    // cell size. Seed it now (before any window resize) and keep it current in resize().
+-    _terminal->setCellPixelSize(_renderer.gridMetrics().cellSize);
++    seedTerminal(*_terminal, colorPalette, _renderer.gridMetrics().cellSize);
+ }
+ 
+ TerminalSession::~TerminalSession()
