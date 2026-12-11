@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: smithwicks-red <281441634+smithwicks-red@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:09:15 +0000
+Subject: [PATCH] ppc64: accurate vector expf; SiLU*up across cores for prefill
+
+The vector exp used by SiLU/GELU had ~2e-5 relative error; replace with a
+Cephes expf (~1.4 ulp). FORGE_PPC_EXP=0 keeps the old one. Prefill-sized
+silu_multiply inputs are split across the pool in multiples of 4 (same
+per-element code).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01TDRqT72egs8Xrvo1Fbggwj
+---
+ .../cpu/arch/ppc64/elementwise_kernels.h      | 49 ++++++++++++++++++-
+ src/operators/cpu/elementwise.cpp             | 15 ++++++
+ 2 files changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/src/operators/cpu/arch/ppc64/elementwise_kernels.h b/src/operators/cpu/arch/ppc64/elementwise_kernels.h
+index f36444f..2ca65e2 100644
+--- a/src/operators/cpu/arch/ppc64/elementwise_kernels.h
++++ b/src/operators/cpu/arch/ppc64/elementwise_kernels.h
+@@ -65,14 +65,52 @@ static inline void mul_f32_vec(const float* a, const float* b, float* out, int n
+     }
+ }
+ 
++// ---- ppc_exp_f32: Cephes expf, ~1-2 ulp ----
++// The baseline cephes_exp_f32_taylor below uses the degree-6 Taylor series of
++// 2^f on [0,1), whose truncation error reaches ~2e-5 relative as f -> 1
++// (measured under qemu), not the 1e-6 it claimed. This is the original Cephes expf:
++// n = round(x / ln2), r = x - n*ln2 with ln2 split in two (Cody-Waite) so r is
++// exact, then a degree-5 minimax polynomial on |r| <= ln2/2. Inputs are
++// clamped to [-87.3, 86.5]; exp(-87.3) ~ 1.2e-38 stays a normal float (AltiVec
++// flushes denormals), which softmax callers treat as zero weight anyway. The
++// upper bound keeps 1/(1 + exp(x)) normal too: above ~87.3 the reciprocal
++// estimate in ppc_div is denormal, flushed to 0, and tanh/GELU/sigmoid break
++// (GELU(x) came out as x/2 for x >= ~10.5 with 88.3).
++static inline __vector float ppc_exp_f32(__vector float x) {
++    const __vector float nz = vec_splats(-0.0f);
++    x = vec_min(vec_max(x, vec_splats(-87.3f)), vec_splats(86.5f));
++    // n = floor(x*log2e + 0.5)
++    const __vector float fx = vec_floor(vec_madd(x, vec_splats(1.44269504088896341f),
++                                                 vec_splats(0.5f)));
++    // r = x - n*C1 - n*C2   (C1 + C2 = ln2, C1 exact in 9 bits)
++    __vector float r = vec_nmsub(fx, vec_splats(0.693359375f), x);
++    r = vec_nmsub(fx, vec_splats(-2.12194440e-4f), r);
++    const __vector float r2 = vec_madd(r, r, nz);
++    __vector float y = vec_splats(1.9875691500E-4f);
++    y = vec_madd(y, r, vec_splats(1.3981999507E-3f));
++    y = vec_madd(y, r, vec_splats(8.3334519073E-3f));
++    y = vec_madd(y, r, vec_splats(4.1665795894E-2f));
++    y = vec_madd(y, r, vec_splats(1.6666665459E-1f));
++    y = vec_madd(y, r, vec_splats(5.0000001201E-1f));
++    y = vec_madd(y, r2, r);
++    y = y + vec_splats(1.0f);
++    // * 2^n
++    const __vector signed int n = vec_cts(fx, 0);
++    const __vector unsigned int eb = vec_sl((__vector unsigned int)(n + vec_splats((signed int)127)),
++                                            vec_splats((unsigned int)23));
++    return vec_madd(y, (__vector float)eb, nz);
++}
++
+ // ---- Cephes-style exp approximation (VSX) ----
+ // exp(x) = 2^(x/ln2), separate integer and fractional parts.
+ // Uses 6th-order polynomial for 2^f, f in [0,1).
+-// Max relative error < 1e-6 for |x| <= 20. Matches the x86 AVX2 / ARM64 NEON Cephes path.
++// Measured max relative error 2.1e-5 (Taylor truncation near f -> 1), not the
++// 1e-6 first claimed. Kept as the FORGE_PPC_EXP=0 path for A/B against the
++// baseline; cephes_exp_f32_vsx below dispatches to ppc_exp_f32 by default.
+ // x * log2(e) is clamped to [-125, 125] (|x| <~ 86.6): beyond that the
+ // exponent bits built below would wrap. The bound also keeps exp(x) and
+ // 1 / (1 + exp(x)) normal floats.
+-static inline __vector float cephes_exp_f32_vsx(__vector float x) {
++static inline __vector float cephes_exp_f32_taylor(__vector float x) {
+     const float log2e = 1.4426950408889634f;
+     const float c1    = 0.6931471805599453f;
+     const float c2    = 0.2402265069591007f;
+@@ -106,6 +144,13 @@ static inline __vector float cephes_exp_f32_vsx(__vector float x) {
+     return poly * (__vector float)exp_bits;
+ }
+ 
++// The exp used by silu/gelu/tanh/sigmoid. FORGE_PPC_EXP=1 (default): Cephes
++// expf, ~1.4 ulp. FORGE_PPC_EXP=0: the original Taylor version (bit-identical
++// to the g5 baseline branch).
++static FORGE_PPC_INLINE __vector float cephes_exp_f32_vsx(__vector float x) {
++    return g_ppc_exp ? ppc_exp_f32(x) : cephes_exp_f32_taylor(x);
++}
++
+ // ---- silu_mul_f32_vec: out[i] = silu(gate[i]) * up[i] ----
+ // silu(x) = x * sigmoid(x) = x / (1 + exp(-x))
+ // Uses Cephes-style exp approximation (max error < 1e-6).
+diff --git a/src/operators/cpu/elementwise.cpp b/src/operators/cpu/elementwise.cpp
+index e7f0540..6d2c71f 100644
+--- a/src/operators/cpu/elementwise.cpp
++++ b/src/operators/cpu/elementwise.cpp
+@@ -13,6 +13,9 @@
+ #include "forge/dtype_contract.h"
+ 
+ #include "cpu/simd.h"
++#if defined(USE_ALTIVEC)
++#    include "cpu/common/thread_pool.h"
++#endif
+ 
+ #ifdef USE_CUDA
+ #    include <cuda_runtime.h>
+@@ -181,6 +184,18 @@ TensorPtr silu_multiply(const TensorPtr& gate, const TensorPtr& up) {
+         const float* g_data = static_cast<const float*>(gate->data());
+         const float* u_data = static_cast<const float*>(up->data());
+         float* o_data = static_cast<float*>(out->data());
++#if defined(USE_ALTIVEC)
++        // Prefill-sized inputs: split across the pool in multiples of 4, so
++        // every element takes the same vector (or tail) code as one call.
++        if (n >= 16384) {
++            const int n4 = n & ~3;
++            forge::cpu::parallel_for_chunks(n4 / 4, 1024, [&](int g0, int g1) {
++                forge::cpu::silu_mul_f32_vec(g_data + 4 * (size_t)g0, u_data + 4 * (size_t)g0,
++                                             o_data + 4 * (size_t)g0, 4 * (g1 - g0));
++            });
++            if (n4 < n) forge::cpu::silu_mul_f32_vec(g_data + n4, u_data + n4, o_data + n4, n - n4);
++        } else
++#endif
+         forge::cpu::silu_mul_f32_vec(g_data, u_data, o_data, n);
+     }
+     return out;
+-- 
+2.43.0
+
