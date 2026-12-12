@@ -1,0 +1,1851 @@
+From 16b64b54d8f66579aa58c8ecf56b577a2c1b8cb9 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 9 Dec 2026 14:19:33 +0000
+Subject: [PATCH 87/88] feat(macos): split panes
+
+A window now holds several terminals side by side or stacked, each with its
+own shell or SSH connection (roadmap P12):
+
+  Shell > Split Vertically / Horizontally   Cmd-D / Shift-Cmd-D
+  Shell > Close (the pane) / Close Window   Cmd-W / Shift-Cmd-W
+  View  > Select Next / Previous Pane       Cmd-] / Cmd-[
+  View  > Select Pane Above/Below/Left/Right Opt-Cmd-arrows
+  View  > Zoom Pane                         Shift-Cmd-Return
+
+TerminalWindowController (new) owns the window, a vtworkspace pane model
+through WorkspaceBridge, and one TerminalView per pane. It is the window's
+delegate, so the menu actions reach it through the responder chain. After
+every split, close or zoom it rebuilds the view tree from the model: nested
+NSSplitViews with thin dividers, reusing the pane views, each split view
+attached to the window before panes move into it. Divider drags snap to whole
+cells, keep panes at least 10 columns / 3 lines, and write the ratio back to
+the model so rebuilds keep it.
+
+TerminalView no longer touches its window. It reports shell exit, gaining
+focus and title changes to a TerminalViewDelegate, keeps its own pane title,
+sends focus-out on resignFirstResponder (hollow cursor, DECSET 1004), and
+the window's focused pane gets focus in/out as the window gains or loses key.
+Traditional full screen moved to the controller, which also restores the
+presentation options if a full-screen window is closed.
+
+New panes take the focused pane's settings and start in the current
+directory of its foreground process (bridge_spawn_directory, via
+vtpty::Process::workingDirectory's proc_pidinfo); bridge_create takes the
+directory.
+
+Fixes the split exposed:
+- A shell that exits now closes its pane (and a one-pane window). The
+  engine reports the end of the PTY to no one, so the session's read loop
+  now does, unless the shell lived under a second (its error stays
+  readable). Before, the window stayed open with a dead terminal.
+- A pane's session is stopped (PTY closed, read thread joined) while its
+  view is still retained, then released. Releasing first let a read-thread
+  callback retain the view mid-dealloc and run on freed memory later.
+- setFrameSize: makes the pane's own GL context current before resizing:
+  the resize issues GL calls (viewport, atlas) that otherwise reach
+  whichever pane's context drew last.
+- A GL pane updates its surface on NSViewGlobalFrameDidChangeNotification
+  (a divider can move a pane without resizing it) and after every layout
+  rebuild (a pane moved to another split view may keep its size), and
+  drops its drawable only if it is still out of the window a run loop
+  turn later.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt              |   5 +-
+ src/contour_macos/SessionBridge.cpp           |  34 +-
+ src/contour_macos/SessionBridge.h             |  21 +-
+ src/contour_macos/TerminalSession.cpp         |  55 +-
+ src/contour_macos/TerminalSession.h           |  20 +-
+ src/contour_macos/TerminalView.h              |  54 +-
+ src/contour_macos/TerminalView.mm             | 219 ++++--
+ src/contour_macos/TerminalWindowController.h  |  67 ++
+ src/contour_macos/TerminalWindowController.mm | 717 ++++++++++++++++++
+ src/contour_macos/main.mm                     | 117 ++-
+ 10 files changed, 1155 insertions(+), 154 deletions(-)
+ create mode 100644 src/contour_macos/TerminalWindowController.h
+ create mode 100644 src/contour_macos/TerminalWindowController.mm
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 9c0bd73ba..1fe92acce 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -107,7 +107,7 @@ if(APPLE)
+     # modern compiler, so we cannot just swap CMAKE_OBJCXX_COMPILER. Instead, when a separate
+     # frontend ObjC++ compiler is given, compile the two frontend .mm files with a custom
+     # command invoking it directly and link the resulting objects into `contour`. The opaque
+-    # SessionBridge means those .mm files depend on no C++23 engine code (only plain
++    # SessionBridge/WorkspaceBridge mean those .mm files depend on no C++23 engine code (only plain
+     # structs/pointers cross the boundary), so gcc-4.2 objects link cleanly with the modern
+     # C++23 engine libraries.
+     set(CONTOUR_MACOS_OBJCXX_COMPILER "" CACHE STRING
+@@ -127,9 +127,10 @@ Empty = use the modern default OBJCXX compiler.")
+         "Use libdispatch (dispatch_async_f/dispatch_sync_f) instead of performSelectorOnMainThread: \
+ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+ 
+-    set(_app_headers TerminalView.h SessionBridge.h)
++    set(_app_headers TerminalView.h TerminalWindowController.h SessionBridge.h WorkspaceBridge.h)
+     set(_app_mm
+         "${CMAKE_CURRENT_SOURCE_DIR}/TerminalView.mm"
++        "${CMAKE_CURRENT_SOURCE_DIR}/TerminalWindowController.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/main.mm"
+     )
+ 
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index 8966f37d8..72a5e8822 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -16,6 +16,7 @@
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <optional>
+ #include <string>
+ 
+@@ -76,7 +77,8 @@ TerminalSession* bridge_create(int widthPx,
+                                int renderMode,
+                                char const* themeName,
+                                BridgeSshConfig const& ssh,
+-                               char const* shellOverride)
++                               char const* shellOverride,
++                               char const* workingDirectory)
+ {
+     auto fonts = makeFontDescriptions(font.family ? font.family : "Menlo", font.sizePt, font.dpiX, font.dpiY);
+ 
+@@ -140,7 +142,8 @@ TerminalSession* bridge_create(int widthPx,
+                                backend,
+                                palette,
+                                std::move(sshOptions),
+-                               shell);
++                               shell,
++                               std::filesystem::path(workingDirectory ? workingDirectory : ""));
+ }
+ 
+ void bridge_destroy(TerminalSession* session)
+@@ -148,6 +151,11 @@ void bridge_destroy(TerminalSession* session)
+     delete session;
+ }
+ 
++void bridge_terminate(TerminalSession* session)
++{
++    session->terminate();
++}
++
+ int bridge_render_mode(TerminalSession* session)
+ {
+     return session->renderBackend() == TerminalSession::RenderBackend::OpenGL ? BridgeRender_OpenGL
+@@ -162,6 +170,23 @@ char* bridge_working_directory(TerminalSession* session)
+     return strdup(cwd.c_str());
+ }
+ 
++char* bridge_spawn_directory(TerminalSession* session)
++{
++    auto const directory = session->spawnDirectory();
++    return directory.empty() ? nullptr : strdup(directory.c_str());
++}
++
++void bridge_cell_metrics(TerminalSession* session, int* outCellWidth, int* outCellHeight, int* outMargin)
++{
++    auto const metrics = session->cellMetrics();
++    if (outCellWidth)
++        *outCellWidth = metrics.width;
++    if (outCellHeight)
++        *outCellHeight = metrics.height;
++    if (outMargin)
++        *outMargin = metrics.margin;
++}
++
+ int bridge_gl_probe(char* reason, int reasonSize)
+ {
+     auto why = std::string {};
+@@ -310,6 +335,11 @@ void bridge_focus_in(TerminalSession* session)
+     session->terminal().sendFocusInEvent();
+ }
+ 
++void bridge_focus_out(TerminalSession* session)
++{
++    session->terminal().sendFocusOutEvent();
++}
++
+ int bridge_mouse_wheel(TerminalSession* session, int x, int y, int lines, uint32_t modifiers)
+ {
+     if (lines == 0)
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index 9ac70ae46..3b2a38649 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -78,8 +78,9 @@ enum BridgeRenderMode
+ };
+ 
+ /// Creates a session sized to (widthPx, heightPx) using the given render backend and color theme.
+-/// themeName is "dark" or "light" (case-insensitive; anything else = dark). The shell's read loop
+-/// is NOT started yet — call bridge_start(). Returns nullptr on failure.
++/// themeName is "dark" or "light" (case-insensitive; anything else = dark). A local shell starts in
++/// workingDirectory if it names an existing directory, else in the home directory (null = home).
++/// The shell's read loop is NOT started yet — call bridge_start(). Returns nullptr on failure.
+ TerminalSession* bridge_create(int widthPx,
+                                int heightPx,
+                                BridgeFontConfig const& font,
+@@ -87,7 +88,8 @@ TerminalSession* bridge_create(int widthPx,
+                                int renderMode,
+                                char const* themeName,
+                                BridgeSshConfig const& ssh,
+-                               char const* shellOverride);
++                               char const* shellOverride,
++                               char const* workingDirectory);
+ 
+ /// Returns the render backend the session was created with (a BridgeRenderMode value). The view
+ /// uses this to choose its presentation path (CGImage blit vs GL context present).
+@@ -98,6 +100,14 @@ int bridge_render_mode(TerminalSession* session);
+ /// reflects the directory the shell was spawned in. Used to seed a meaningful initial window title.
+ char* bridge_working_directory(TerminalSession* session);
+ 
++/// Returns the directory a new pane split off this session should start in (the current directory of
++/// the shell's foreground process) as a freshly malloc()'d UTF-8 C string (caller frees), or null if
++/// unknown, e.g. for an SSH session.
++char* bridge_spawn_directory(TerminalSession* session);
++
++/// Reports the cell size and the page margin around the grid, in view pixels.
++void bridge_cell_metrics(TerminalSession* session, int* outCellWidth, int* outCellHeight, int* outMargin);
++
+ /// GL lifecycle. Call with the view's GL context current: bridge_gl_initialize() once after the
+ /// context exists (creates the program/atlas), bridge_gl_teardown() before the context is torn
+ /// down. No-ops under the CPU backend.
+@@ -109,6 +119,10 @@ void bridge_gl_teardown(TerminalSession* session);
+ 
+ void bridge_destroy(TerminalSession* session);
+ 
++/// Stops the session (closes the PTY, joins the read thread) without destroying it. Idempotent; no
++/// callback fires once it returns.
++void bridge_terminate(TerminalSession* session);
++
+ /// Spawns the shell and starts the parser thread.
+ void bridge_start(TerminalSession* session);
+ 
+@@ -174,6 +188,7 @@ void bridge_mouse_press(TerminalSession* session, int x, int y, uint32_t modifie
+ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifiers);
+ void bridge_mouse_release(TerminalSession* session, int x, int y, uint32_t modifiers);
+ void bridge_focus_in(TerminalSession* session);
++void bridge_focus_out(TerminalSession* session);
+ 
+ /// Scrolls the viewport by the given number of lines (positive = toward older/scrollback,
+ /// negative = toward newer/bottom). Returns true if the viewport moved.
+diff --git a/src/contour_macos/TerminalSession.cpp b/src/contour_macos/TerminalSession.cpp
+index 01a9de6b1..dd127cfa0 100644
+--- a/src/contour_macos/TerminalSession.cpp
++++ b/src/contour_macos/TerminalSession.cpp
+@@ -38,6 +38,9 @@ namespace
+ {
+     constexpr int PageMarginPx = 2;
+ 
++    /// A session whose shell exits sooner than this keeps its pane open (see mainLoop()).
++    constexpr auto MinimumLifetimeToClose = std::chrono::seconds(1);
++
+     [[nodiscard]] bool isEnvironmentSet(char const* name)
+     {
+         auto const* value = std::getenv(name);
+@@ -63,8 +66,17 @@ namespace
+         return "en_US.UTF-8";
+     }
+ 
++    [[nodiscard]] std::filesystem::path existingDirectoryOrHome(std::filesystem::path const& requested)
++    {
++        auto error = std::error_code {};
++        if (!requested.empty() && std::filesystem::is_directory(requested, error))
++            return requested;
++        return vtpty::Process::homeDirectory();
++    }
++
+     [[nodiscard]] std::unique_ptr<vtpty::Pty> makeLocalPty(vtbackend::PageSize pageSize,
+-                                                           std::string const& shellOverride)
++                                                           std::string const& shellOverride,
++                                                           std::filesystem::path const& startDirectory)
+     {
+         // Use the configured shell if one was set, else the account's login shell (pw_shell — the
+         // engine's loginShell() does not consult $SHELL).
+@@ -78,7 +90,7 @@ namespace
+         // and ksh; an exotic custom `shell` override that does not recognize it would need to ignore
+         // or reject the flag on its own.
+         exe.arguments = { "-l" };
+-        exe.workingDirectory = vtpty::Process::homeDirectory();
++        exe.workingDirectory = startDirectory;
+         exe.env = vtpty::Process::Environment {
+             { "TERM", "xterm-256color" },
+             { "TERMINAL_NAME", "contour" },
+@@ -105,10 +117,11 @@ namespace
+         vtbackend::PageSize pageSize,
+         TerminalSession::SshOptions const& ssh,
+         std::string const& shellOverride,
++        std::filesystem::path const& startDirectory,
+         std::function<bool(std::string, int, std::string)> const& verifyHostkey)
+     {
+         if (ssh.host.empty())
+-            return makeLocalPty(pageSize, shellOverride);
++            return makeLocalPty(pageSize, shellOverride, startDirectory);
+ 
+ #if defined(VTPTY_LIBSSH2)
+         auto const home = vtpty::Process::homeDirectory();
+@@ -134,7 +147,7 @@ namespace
+         return std::make_unique<vtpty::SshSession>(config, onHostkey);
+ #else
+         (void) verifyHostkey;
+-        return makeLocalPty(pageSize, shellOverride);
++        return makeLocalPty(pageSize, shellOverride, startDirectory);
+ #endif
+     }
+ 
+@@ -150,7 +163,8 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+                                  RenderBackend backend,
+                                  vtbackend::ColorPalette colorPalette,
+                                  SshOptions ssh,
+-                                 std::string shellOverride):
++                                 std::string shellOverride,
++                                 std::filesystem::path workingDirectory):
+     _callbacks { std::move(callbacks) },
+     _pageSize { pageSize },
+     _surfaceSize { surfaceSize },
+@@ -198,6 +212,9 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+ 
+     _pageSize = derivePageSize(surfaceSize);
+ 
++    auto const startDirectory =
++        ssh.host.empty() ? existingDirectoryOrHome(workingDirectory) : vtpty::Process::homeDirectory();
++
+     _terminal = std::make_unique<vtbackend::Terminal>(
+         *this,
+         // The engine resolves its environment reads ($HOME, $CONTOUR_SYNC_PTY_OUTPUT) at
+@@ -206,7 +223,7 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+         // main() makes.
+         core::defaultEnvironment(),
+         core::platform::NativeFileSystem::instance(),
+-        makePty(_pageSize, ssh, shellOverride, _callbacks.verifySshHostkey),
++        makePty(_pageSize, ssh, shellOverride, startDirectory, _callbacks.verifySshHostkey),
+         makeTerminalSettings(_pageSize),
+         // No status-line {Command} items: this frontend shows no indicator status line.
+         std::nullopt,
+@@ -216,7 +233,7 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+     // The engine only learns the working directory from OSC 7 (which shells emit after their first
+     // prompt), so it is empty at startup. Seed it with the directory the shell was spawned in so the
+     // window has a meaningful title immediately; OSC 7 updates take over once the shell reports one.
+-    _terminal->setCurrentWorkingDirectory(vtpty::Process::homeDirectory().string());
++    _terminal->setCurrentWorkingDirectory(startDirectory.string());
+ 
+     _renderTarget->setRenderSize(surfaceSize);
+     _renderer.applyResize(
+@@ -249,6 +266,23 @@ vtbackend::PageSize TerminalSession::derivePageSize(ImageSize surfaceSize) const
+                                  vtbackend::ColumnCount(static_cast<int>(columns)) };
+ }
+ 
++std::string TerminalSession::spawnDirectory() const
++{
++    auto const* const process = dynamic_cast<vtpty::Process const*>(&_terminal->device());
++    if (!process)
++        return {};
++    auto directory = process->workingDirectory();
++    return directory == "." ? std::string {} : directory;
++}
++
++TerminalSession::CellMetrics TerminalSession::cellMetrics() const
++{
++    auto const cell = _renderer.gridMetrics().cellSize;
++    return CellMetrics { .width = static_cast<int>(unbox(cell.width)),
++                         .height = static_cast<int>(unbox(cell.height)),
++                         .margin = PageMarginPx };
++}
++
+ vtbackend::CellLocation TerminalSession::pixelToCell(int x, int y) const
+ {
+     auto const cell = _renderer.gridMetrics().cellSize;
+@@ -274,6 +308,7 @@ void TerminalSession::start()
+     if (_started)
+         return;
+     _started = true;
++    _startTime = std::chrono::steady_clock::now();
+     _terminal->device().start();
+     _readThread = std::make_unique<std::thread>([this] { mainLoop(); });
+ }
+@@ -296,6 +331,12 @@ void TerminalSession::mainLoop()
+         // before continuing (chafa/sayaka querying before a sixel) also get their answer promptly.
+         _terminal->flushInput();
+     }
++
++    // The PTY closed on its own: the shell (or the SSH connection) ended. The engine reports this to no
++    // one, so tell the host, which closes the pane. A shell that dies right after starting is left on
++    // screen instead, so whatever it printed about why stays readable.
++    if (!_terminating.load() && std::chrono::steady_clock::now() - _startTime >= MinimumLifetimeToClose)
++        onClosed();
+ }
+ 
+ void TerminalSession::terminate()
+diff --git a/src/contour_macos/TerminalSession.h b/src/contour_macos/TerminalSession.h
+index 0718a20b1..1b9ae28d9 100644
+--- a/src/contour_macos/TerminalSession.h
++++ b/src/contour_macos/TerminalSession.h
+@@ -9,6 +9,9 @@
+ #include <vtrasterizer/RenderTarget.hpp>
+ #include <vtrasterizer/Renderer.hpp>
+ 
++#include <atomic>
++#include <chrono>
++#include <filesystem>
+ #include <functional>
+ #include <memory>
+ #include <mutex>
+@@ -78,7 +81,8 @@ class TerminalSession: public vtbackend::Terminal::Events
+                     RenderBackend backend,
+                     vtbackend::ColorPalette colorPalette,
+                     SshOptions ssh,
+-                    std::string shellOverride);
++                    std::string shellOverride,
++                    std::filesystem::path workingDirectory);
+     ~TerminalSession() override;
+ 
+     /// Spawns the shell and starts the read/parse thread.
+@@ -100,6 +104,19 @@ class TerminalSession: public vtbackend::Terminal::Events
+     /// lifecycle (initializeGL/teardownGL) with the context current.
+     [[nodiscard]] GLRenderTarget* glTarget() noexcept { return _gl; }
+ 
++    /// The directory a new pane next to this one should start in: the current directory of the
++    /// shell's foreground process. Empty when unknown (e.g. an SSH session).
++    [[nodiscard]] std::string spawnDirectory() const;
++
++    /// Cell size and the page margin around the grid, in view pixels.
++    struct CellMetrics
++    {
++        int width = 0;
++        int height = 0;
++        int margin = 0;
++    };
++    [[nodiscard]] CellMetrics cellMetrics() const;
++
+     /// Maps a view pixel coordinate (top-left origin) to a grid cell location.
+     [[nodiscard]] vtbackend::CellLocation pixelToCell(int x, int y) const;
+ 
+@@ -143,6 +160,7 @@ class TerminalSession: public vtbackend::Terminal::Events
+     std::unique_ptr<std::thread> _readThread;
+     std::atomic<bool> _terminating { false };
+     bool _started = false;
++    std::chrono::steady_clock::time_point _startTime {};
+     std::string _lastWorkingDirectory; ///< last cwd seen, to detect OSC 7 changes
+ };
+ 
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 74e02d76f..3adb18a50 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -3,6 +3,19 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++@class TerminalView;
++
++// What a pane tells the window that hosts it. Implemented by TerminalWindowController. All calls
++// arrive on the main thread.
++@protocol TerminalViewDelegate
++// The pane's shell exited (or its SSH connection closed).
++- (void)terminalViewDidClose:(TerminalView*)view;
++// The pane became the first responder (clicked, or focused by the controller).
++- (void)terminalViewDidBecomeActive:(TerminalView*)view;
++// The pane's title (paneTitle) changed.
++- (void)terminalViewTitleDidChange:(TerminalView*)view;
++@end
++
+ // An NSView that hosts one terminal session. It drives the render loop in -drawRect:, translates
+ // NSEvents into engine input, and marshals the session's parser-thread callbacks onto the main
+ // thread. It presents the frame one of two ways depending on the session's render backend: the CPU
+@@ -18,17 +31,18 @@
+     NSOpenGLContext* _glContext; // non-nil only under the OpenGL backend
+     int _renderMode;       // BridgeRenderMode, cached from the session
+     BOOL _glInitialized;   // GL program/atlas created (once the context is current)
+-    BOOL _fullScreen;      // in traditional (borderless) full-screen
+-    NSRect _savedWindowFrame;    // window frame to restore on exit
+-    NSUInteger _savedStyleMask;  // window style mask to restore on exit
+     NSScroller* _scroller;  // non-nil only when the scrollbar is enabled (see initWithFrame:...)
+     BOOL _scrollerTracking; // YES while the user is dragging the scroller's knob
++    id<TerminalViewDelegate> _delegate; // not retained
++    NSString* _paneTitle;
++    BOOL _shutDown;
+ }
+ 
+ // Creates the session (spawning a shell) sized to the given frame, using the given render backend
+ // (a BridgeRenderMode value: 0 = CPU, 1 = OpenGL) and color theme ("dark"/"light"). Returns nil on
+ // failure.
+ // sshDestination is "user@host[:port]" to open an SSH session, or nil/empty for a local shell.
++// workingDirectory is where a local shell starts; nil = the home directory.
+ // showsScrollbar adds a vertical NSScroller docked to the right edge (classic, always-visible
+ // style; hidden automatically while the alternate screen -- e.g. vim/less -- is active).
+ - (id)initWithFrame:(NSRect)frame
+@@ -38,18 +52,42 @@
+               theme:(NSString*)theme
+      sshDestination:(NSString*)sshDestination
+               shell:(NSString*)shell
++   workingDirectory:(NSString*)workingDirectory
+       showsScrollbar:(BOOL)showsScrollbar;
+ 
++- (void)setDelegate:(id<TerminalViewDelegate>)delegate;
++
++// Stops the session for good: ends its read thread (so no callback can arrive after this returns),
++// closes the PTY and drops the delegate. Call while the view is still retained, before letting it go:
++// a callback racing a dealloc would otherwise retain a view that is already being freed. The view
++// draws and handles input no more.
++- (void)shutDown;
++
++// The pane's title: the shell's OSC 0/2 title, else the last component of its working directory.
++- (NSString*)paneTitle;
++
++// YES when the session renders with OpenGL (it fell back to the CPU otherwise).
++- (BOOL)usesOpenGL;
++
++// The directory a pane split off this one should start in, or nil if unknown (e.g. SSH).
++- (NSString*)spawnDirectory;
++
++// Cell size and page margin, in view pixels.
++- (void)getCellWidth:(int*)cellWidth height:(int*)cellHeight margin:(int*)margin;
++
++// Moves the GL surface to where the view now is in its window. Call after moving the view.
++- (void)updateSurface;
++
++// Tells the terminal whether it has keyboard focus (focus reporting, hollow cursor when not).
++- (void)setTerminalFocused:(BOOL)focused;
++
+ // Requests a repaint on the main thread (safe to call from any thread).
+ - (void)requestRedraw;
+ 
+ // Creates the scrollbar (an NSScroller docked to the right edge of container's bounds, tracking
+ // this view's height) and adds it to container, a sibling view of this one (NOT a subview of this
+-// view) sized to the full window content area. Only valid when this view was created with
+-// showsScrollbar:YES. Safe to call at most once.
++// view) sized to the full pane. Only valid when this view was created with showsScrollbar:YES.
++// Safe to call at most once.
+ - (void)attachScroller:(NSView*)container;
+ 
+-// Toggles traditional (borderless-window) full screen. Menu action (View > Toggle Full Screen).
+-- (void)toggleTraditionalFullScreen:(id)sender;
+-
+ @end
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index cdd16da19..d5fe39eda 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -265,14 +265,17 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ - (void)scrollerAction:(NSScroller*)sender;
+ - (NSString*)titleFromWorkingDirectory:(NSString*)cwd;
+ - (void)updateTitleFromWorkingDirectory;
+-- (void)setWindowTitle:(NSString*)title;
++- (void)setPaneTitle:(NSString*)title;
++- (void)globalFrameDidChange:(NSNotification*)note;
++- (void)detachGLDrawableIfOffscreen;
+ @end
+ 
+ @implementation TerminalView
+ 
++// The live session, or NULL once shutDown has stopped it (the object itself lives until dealloc).
+ - (TerminalSession*)session
+ {
+-    return static_cast<TerminalSession*>(_session);
++    return _shutDown ? NULL : static_cast<TerminalSession*>(_session);
+ }
+ 
+ - (id)initWithFrame:(NSRect)frame
+@@ -282,6 +285,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+               theme:(NSString*)theme
+      sshDestination:(NSString*)sshDestination
+               shell:(NSString*)shell
++   workingDirectory:(NSString*)workingDirectory
+       showsScrollbar:(BOOL)showsScrollbar
+ {
+     self = [super initWithFrame:frame];
+@@ -293,6 +297,9 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     _renderMode = renderMode;
+     _scroller = nil;
+     _scrollerTracking = NO;
++    _delegate = nil;
++    _shutDown = NO;
++    _paneTitle = [@"contour" retain];
+ 
+     contour_macos::BridgeFontConfig font;
+     font.family = [fontFamily UTF8String];
+@@ -381,7 +388,9 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+                                             renderMode,
+                                             [theme UTF8String],
+                                             ssh,
+-                                            [shell length] ? [shell UTF8String] : NULL);
++                                            [shell length] ? [shell UTF8String] : NULL,
++                                            [workingDirectory length] ? [workingDirectory fileSystemRepresentation]
++                                                                      : NULL);
+     if (!_session)
+     {
+         [self release];
+@@ -399,6 +408,15 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     }
+ 
+     contour_macos::bridge_start([self session]);
++    [self updateTitleFromWorkingDirectory];
++
++    // A GL surface sits over the window at the view's position; when a split divider moves this
++    // pane without resizing it, only this notification says the surface must follow.
++    if (_glContext)
++        [[NSNotificationCenter defaultCenter] addObserver:self
++                                                 selector:@selector(globalFrameDidChange:)
++                                                     name:NSViewGlobalFrameDidChangeNotification
++                                                   object:self];
+ 
+     // Accept dropped files and text: a file drop pastes its shell-quoted path(s); a text drop pastes
+     // the text. Both go through the normal paste path, so a program reading stdin (or the shell) sees
+@@ -443,7 +461,10 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ 
+ - (void)dealloc
+ {
+-    TerminalSession* s = [self session];
++    [[NSNotificationCenter defaultCenter] removeObserver:self];
++    [_paneTitle release];
++    _paneTitle = nil;
++    TerminalSession* s = static_cast<TerminalSession*>(_session);
+     if (_scroller)
+     {
+         // _scroller is owned by the container view's subviews array, not by us (see
+@@ -490,16 +511,82 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     [self setNeedsDisplay:YES];
+ }
+ 
+-// Sets the window title, appending the render-backend indicator. GL sessions get a trailing
+-// " — GL" so it is obvious which backend a window is actually using; CPU sessions get no suffix to
+-// keep that case clean. All title paths funnel through here so the tag is
+-// consistent whether the title came from the working directory or a shell OSC sequence.
+-- (void)setWindowTitle:(NSString*)title
++- (void)setDelegate:(id<TerminalViewDelegate>)delegate
++{
++    _delegate = delegate;
++}
++
++- (NSString*)paneTitle
+ {
+-    NSString* shown = title;
+-    if (_renderMode == contour_macos::BridgeRender_OpenGL)
+-        shown = [title stringByAppendingString:[NSString stringWithUTF8String:" \xE2\x80\x94 GL"]];
+-    [[self window] setTitle:shown];
++    return _paneTitle;
++}
++
++- (BOOL)usesOpenGL
++{
++    return _renderMode == contour_macos::BridgeRender_OpenGL;
++}
++
++- (NSString*)spawnDirectory
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return nil;
++    char* directory = contour_macos::bridge_spawn_directory(session);
++    if (!directory)
++        return nil;
++    NSString* result = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:directory
++                                                                                   length:strlen(directory)];
++    free(directory);
++    return result;
++}
++
++- (void)getCellWidth:(int*)cellWidth height:(int*)cellHeight margin:(int*)margin
++{
++    TerminalSession* session = [self session];
++    if (session)
++    {
++        contour_macos::bridge_cell_metrics(session, cellWidth, cellHeight, margin);
++        return;
++    }
++    if (cellWidth)
++        *cellWidth = 0;
++    if (cellHeight)
++        *cellHeight = 0;
++    if (margin)
++        *margin = 0;
++}
++
++- (void)shutDown
++{
++    _delegate = nil;
++    if (_shutDown)
++        return;
++    _shutDown = YES;
++    [self scheduleFrameAfter:-1];
++    contour_macos::bridge_terminate(static_cast<TerminalSession*>(_session));
++}
++
++- (void)setTerminalFocused:(BOOL)focused
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    if (focused)
++        contour_macos::bridge_focus_in(session);
++    else
++        contour_macos::bridge_focus_out(session);
++    [self setNeedsDisplay:YES];
++}
++
++// All title paths (working directory, shell OSC sequence) funnel through here; the window shows the
++// active pane's title.
++- (void)setPaneTitle:(NSString*)title
++{
++    if ([title isEqualToString:_paneTitle])
++        return;
++    [_paneTitle release];
++    _paneTitle = [title copy];
++    [_delegate terminalViewTitleDidChange:self];
+ }
+ 
+ - (void)mainThreadSetTitle:(NSString*)title
+@@ -511,7 +598,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+         [self updateTitleFromWorkingDirectory];
+         return;
+     }
+-    [self setWindowTitle:title];
++    [self setPaneTitle:title];
+ }
+ 
+ - (void)mainThreadBell
+@@ -528,7 +615,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ 
+ - (void)mainThreadClose
+ {
+-    [[self window] close];
++    [_delegate terminalViewDidClose:self];
+ }
+ 
+ - (void)mainThreadVerifyHostkey:(SshHostkeyPrompt*)prompt
+@@ -575,32 +662,60 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     return [last length] ? last : path;
+ }
+ 
+-// Sets the window title from the session's current working directory. Used for the initial title and
++// Sets the pane title from the session's current working directory. Used for the initial title and
+ // as the fallback; shell OSC-0/2 titles (via mainThreadSetTitle:) override it while the shell drives.
+ - (void)updateTitleFromWorkingDirectory
+ {
+-    if (!_session || ![self window])
++    TerminalSession* session = [self session];
++    if (!session)
+         return;
+-    char* cwd = contour_macos::bridge_working_directory([self session]);
++    char* cwd = contour_macos::bridge_working_directory(session);
+     NSString* cwdStr = cwd ? [NSString stringWithUTF8String:cwd] : nil;
+     if (cwd)
+         free(cwd);
+     NSString* title = [self titleFromWorkingDirectory:cwdStr];
+-    [self setWindowTitle:(title ? title : @"contour")];
++    [self setPaneTitle:(title ? title : @"contour")];
+ }
+ 
++// Rearranging split panes takes a pane out of the window and puts it back within one event, and a
++// zoomed-away pane stays out. Only a pane still out of a window on the next turn of the run loop
++// gives up its GL drawable (a surface left attached would linger over the window); one that is back
++// only has its surface moved to its new place.
+ - (void)viewDidMoveToWindow
+ {
+     [super viewDidMoveToWindow];
+-    // Give the window a meaningful initial title as soon as it is placed. The shell's OSC title (if
+-    // any) supersedes this once it arrives.
+-    [self updateTitleFromWorkingDirectory];
++    if (_glContext)
++    {
++        if (![self window])
++            [self performSelector:@selector(detachGLDrawableIfOffscreen) withObject:nil afterDelay:0];
++        else if ([_glContext view] == self)
++            [_glContext update];
++    }
++    [self setNeedsDisplay:YES];
++}
++
++- (void)detachGLDrawableIfOffscreen
++{
++    if (_glContext && ![self window] && [_glContext view] == self)
++        [_glContext clearDrawable];
++}
++
++- (void)globalFrameDidChange:(NSNotification*)note
++{
++    (void) note;
++    [self updateSurface];
++}
++
++- (void)updateSurface
++{
++    if (_glContext && [self window] && [_glContext view] == self)
++        [_glContext update];
+ }
+ 
+ - (void)drawRect:(NSRect)dirtyRect
+ {
+     (void) dirtyRect;
+-    if (!_session)
++    if (![self session])
+         return;
+     int const next =
+         _renderMode == contour_macos::BridgeRender_OpenGL ? [self drawFrameGL] : [self drawFrameCPU];
+@@ -613,7 +728,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ - (void)scheduleFrameAfter:(int)delayMs
+ {
+     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(mainThreadRedraw) object:nil];
+-    if (delayMs < 0)
++    if (delayMs < 0 || _shutDown)
+         return;
+     [self performSelector:@selector(mainThreadRedraw)
+                withObject:nil
+@@ -808,9 +923,13 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     if (session)
+     {
+         // The GL context tracks the view; tell it the drawable changed size so its backing store
+-        // and the next glViewport match the new bounds.
++        // and the next glViewport match the new bounds. The resize itself issues GL calls (viewport,
++        // atlas), which must reach this pane's context, not whichever pane drew last.
+         if (_glContext)
++        {
++            [_glContext makeCurrentContext];
+             [_glContext update];
++        }
+         contour_macos::bridge_resize(
+             session, static_cast<int>(newSize.width), static_cast<int>(newSize.height));
+         [self setNeedsDisplay:YES];
+@@ -904,9 +1023,20 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     TerminalSession* session = [self session];
+     if (session)
+         contour_macos::bridge_focus_in(session);
++    [self setNeedsDisplay:YES];
++    [_delegate terminalViewDidBecomeActive:self];
+     return [super becomeFirstResponder];
+ }
+ 
++- (BOOL)resignFirstResponder
++{
++    TerminalSession* session = [self session];
++    if (session)
++        contour_macos::bridge_focus_out(session);
++    [self setNeedsDisplay:YES];
++    return [super resignFirstResponder];
++}
++
+ // --- Edit menu / standard first-responder actions ---
+ 
+ - (void)copy:(id)sender
+@@ -999,43 +1129,4 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     return NO;
+ }
+ 
+-// --- full screen (traditional / borderless-window, 10.6-compatible) ---
+-
+-// The iTerm2 (2014) approach, minimized: no 10.7 toggleTraditionalFullScreen:, no NSView enterFullScreenMode:.
+-// Enter: save the window frame + style mask, switch the window to a borderless mask sized to the
+-// whole screen, and auto-hide the dock + menu bar via presentation options. Exit: restore all three.
+-// Backend-agnostic — the window resize drives setFrameSize:, which already updates the GL context.
+-- (void)toggleTraditionalFullScreen:(id)sender
+-{
+-    (void) sender;
+-    NSWindow* window = [self window];
+-    if (!window)
+-        return;
+-
+-    if (!_fullScreen)
+-    {
+-        _savedWindowFrame = [window frame];
+-        _savedStyleMask = [window styleMask];
+-
+-        [window setStyleMask:NSBorderlessWindowMask];
+-        [window setFrame:[[window screen] frame] display:YES];
+-        [NSApp setPresentationOptions:(NSApplicationPresentationAutoHideDock
+-                                       | NSApplicationPresentationAutoHideMenuBar)];
+-        // A borderless window is not key by default; make ours key and the view first responder so
+-        // input keeps working.
+-        [window makeKeyAndOrderFront:nil];
+-        [window makeFirstResponder:self];
+-        _fullScreen = YES;
+-    }
+-    else
+-    {
+-        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
+-        [window setStyleMask:_savedStyleMask];
+-        [window setFrame:_savedWindowFrame display:YES];
+-        [window makeKeyAndOrderFront:nil];
+-        [window makeFirstResponder:self];
+-        _fullScreen = NO;
+-    }
+-}
+-
+ @end
+diff --git a/src/contour_macos/TerminalWindowController.h b/src/contour_macos/TerminalWindowController.h
+new file mode 100644
+index 000000000..33f2d9b70
+--- /dev/null
++++ b/src/contour_macos/TerminalWindowController.h
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#import <AppKit/AppKit.h>
++
++#import <contour_macos/TerminalView.h>
++
++// The settings every pane of a window is created with, resolved once per window by the app delegate.
++@interface TerminalSettings: NSObject
++{
++@public
++    NSString* fontFamily;
++    double fontSize;
++    int renderMode;       // BridgeRenderMode
++    NSString* theme;
++    NSString* sshDestination; // nil = local shell
++    NSString* shell;          // nil = login shell
++    BOOL showsScrollbar;
++}
++- (id)initWithFontFamily:(NSString*)fontFamily
++                fontSize:(double)fontSize
++              renderMode:(int)renderMode
++                   theme:(NSString*)theme
++          sshDestination:(NSString*)sshDestination
++                   shell:(NSString*)shell
++          showsScrollbar:(BOOL)showsScrollbar;
++@end
++
++// Owns one terminal window and its split panes. The pane tree lives in vtworkspace's model (through
++// WorkspaceBridge); the window shows it as nested NSSplitViews, rebuilt from the model whenever a
++// pane is split, closed or zoomed. Each pane is a TerminalView with its own session.
++//
++// The controller is the window's delegate, so the pane/window menu actions (sent to the first
++// responder) reach it through the responder chain. It keeps itself alive while its window is open.
++@interface TerminalWindowController: NSObject <NSWindowDelegate, NSSplitViewDelegate, TerminalViewDelegate>
++{
++@private
++    TerminalSettings* _settings;
++    NSWindow* _window;
++    NSView* _root;              // the window's content view; holds the layout's top view
++    void* _workspace;           // contour_macos::Workspace* (owned)
++    NSMutableDictionary* _views; // session id (NSNumber) -> TerminalView
++    NSMutableDictionary* _hosts; // session id (NSNumber) -> the view placed in the layout
++    BOOL _rebuilding;
++    BOOL _fullScreen;
++    NSRect _savedWindowFrame;
++    NSUInteger _savedStyleMask;
++}
++
++// Opens a window with one pane. Returns NO if the first pane's session could not be created.
+++ (BOOL)openWindowWithSettings:(TerminalSettings*)settings;
++
++// Menu actions.
++- (void)splitVertically:(id)sender;
++- (void)splitHorizontally:(id)sender;
++- (void)closePane:(id)sender;
++- (void)closeWindow:(id)sender;
++- (void)selectNextPane:(id)sender;
++- (void)selectPreviousPane:(id)sender;
++- (void)selectPaneLeft:(id)sender;
++- (void)selectPaneRight:(id)sender;
++- (void)selectPaneAbove:(id)sender;
++- (void)selectPaneBelow:(id)sender;
++- (void)togglePaneZoom:(id)sender;
++- (void)toggleTraditionalFullScreen:(id)sender;
++
++@end
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+new file mode 100644
+index 000000000..a1cf391ff
+--- /dev/null
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -0,0 +1,717 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Objective-C++ window controller. Includes only the engine-free bridge headers (plus AppKit), and
++// stays C++98-clean like the other .mm files (see the app CMakeLists).
++
++#import <contour_macos/TerminalWindowController.h>
++
++#include <contour_macos/WorkspaceBridge.h>
++
++#include <math.h>
++#include <stdint.h>
++
++#include <vector>
++
++using contour_macos::Workspace;
++using contour_macos::WorkspaceNode;
++
++namespace
++{
++
++int const MinimumPaneColumns = 10;
++int const MinimumPaneLines = 3;
++CGFloat const FallbackMinimumExtent = 40;
++CGFloat const DividerGrabMargin = 3;
++
++NSNumber* keyFor(uint64_t session)
++{
++    return [NSNumber numberWithUnsignedLongLong:session];
++}
++
++} // namespace
++
++// A window that can still become key/main while borderless, which is required for traditional
++// full screen (the window switches to NSBorderlessWindowMask). A plain NSWindow refuses key status
++// when borderless, which would make the full-screen window unfocusable.
++@interface ContourWindow: NSWindow
++@end
++
++@implementation ContourWindow
++- (BOOL)canBecomeKeyWindow { return YES; }
++- (BOOL)canBecomeMainWindow { return YES; }
++@end
++
++// An NSSplitView that knows which split node of the workspace it shows.
++@interface PaneSplitView: NSSplitView
++{
++@private
++    uint64_t _nodeId;
++}
++- (void)setNodeId:(uint64_t)nodeId;
++- (uint64_t)nodeId;
++@end
++
++@implementation PaneSplitView
++- (void)setNodeId:(uint64_t)nodeId { _nodeId = nodeId; }
++- (uint64_t)nodeId { return _nodeId; }
++@end
++
++@implementation TerminalSettings
++
++- (id)initWithFontFamily:(NSString*)aFontFamily
++                fontSize:(double)aFontSize
++              renderMode:(int)aRenderMode
++                   theme:(NSString*)aTheme
++          sshDestination:(NSString*)anSshDestination
++                   shell:(NSString*)aShell
++          showsScrollbar:(BOOL)aShowsScrollbar
++{
++    self = [super init];
++    if (!self)
++        return nil;
++    fontFamily = [aFontFamily copy];
++    fontSize = aFontSize;
++    renderMode = aRenderMode;
++    theme = [aTheme copy];
++    sshDestination = [anSshDestination copy];
++    shell = [aShell copy];
++    showsScrollbar = aShowsScrollbar;
++    return self;
++}
++
++- (void)dealloc
++{
++    [fontFamily release];
++    [theme release];
++    [sshDestination release];
++    [shell release];
++    [super dealloc];
++}
++
++@end
++
++@interface TerminalWindowController ()
++- (id)initWithSettings:(TerminalSettings*)settings;
++- (Workspace*)workspace;
++- (TerminalView*)activeView;
++- (uint64_t)sessionOfView:(TerminalView*)view;
++- (TerminalView*)addPaneForSession:(uint64_t)session size:(NSSize)size workingDirectory:(NSString*)directory;
++- (void)discardPaneForSession:(uint64_t)session;
++- (void)shutDownPanes;
++- (void)closeSession:(uint64_t)session;
++- (NSView*)placeNodes:(WorkspaceNode const*)nodes
++                count:(int)count
++                index:(int*)index
++                 into:(NSView*)parent
++                frame:(NSRect)frame;
++- (void)rebuildLayout;
++- (void)focusActivePane;
++- (void)updateWindowTitle;
++- (void)splitWith:(int)split;
++- (void)selectPaneInDirection:(int)direction;
++- (void)cycleBy:(int)step;
++- (CGFloat)minimumExtentAcross:(BOOL)sideBySide;
++@end
++
++@implementation TerminalWindowController
++
+++ (BOOL)openWindowWithSettings:(TerminalSettings*)settings
++{
++    // The new controller's reference is the open window's; windowWillClose: gives it up.
++    TerminalWindowController* controller = [[TerminalWindowController alloc] initWithSettings:settings];
++    if (!controller)
++        return NO;
++    [controller->_window center];
++    [controller->_window makeKeyAndOrderFront:nil];
++    [controller focusActivePane];
++    return YES;
++}
++
++- (id)initWithSettings:(TerminalSettings*)settings
++{
++    self = [super init];
++    if (!self)
++        return nil;
++
++    _settings = [settings retain];
++    _views = [[NSMutableDictionary alloc] init];
++    _hosts = [[NSMutableDictionary alloc] init];
++    _rebuilding = NO;
++    _fullScreen = NO;
++    _workspace = contour_macos::workspace_create();
++
++    NSRect const frame = NSMakeRect(0, 0, 720, 432);
++    NSUInteger const style = NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
++                             | NSResizableWindowMask;
++    _window = [[ContourWindow alloc] initWithContentRect:frame
++                                               styleMask:style
++                                                 backing:NSBackingStoreBuffered
++                                                   defer:NO];
++    [_window setReleasedWhenClosed:NO];
++    [_window setTitle:@"contour"];
++    _root = [[NSView alloc] initWithFrame:frame];
++    [_root setAutoresizesSubviews:YES];
++    [_window setContentView:_root];
++    [_window setDelegate:self];
++
++    if (![self addPaneForSession:contour_macos::workspace_active_session([self workspace])
++                            size:frame.size
++                workingDirectory:nil])
++    {
++        [self release];
++        return nil;
++    }
++    [self rebuildLayout];
++    return self;
++}
++
++- (void)dealloc
++{
++    [self shutDownPanes];
++    [_window setDelegate:nil];
++    [_window release];
++    [_root release];
++    [_views release];
++    [_hosts release];
++    contour_macos::workspace_destroy([self workspace]);
++    [_settings release];
++    [super dealloc];
++}
++
++- (Workspace*)workspace
++{
++    return static_cast<Workspace*>(_workspace);
++}
++
++- (TerminalView*)activeView
++{
++    return [_views objectForKey:keyFor(contour_macos::workspace_active_session([self workspace]))];
++}
++
++- (uint64_t)sessionOfView:(TerminalView*)view
++{
++    NSArray* keys = [_views allKeysForObject:view];
++    return [keys count] ? [[keys objectAtIndex:0] unsignedLongLongValue] : 0;
++}
++
++// --- panes ---
++
++// Creates the pane's TerminalView (and its session) and the view that represents it in the layout:
++// the TerminalView itself, or a container holding it and its scrollbar.
++- (TerminalView*)addPaneForSession:(uint64_t)session size:(NSSize)size workingDirectory:(NSString*)directory
++{
++    TerminalSettings* const s = _settings;
++    CGFloat const scrollerWidth = s->showsScrollbar ? [NSScroller scrollerWidth] : 0;
++    NSRect const hostFrame = NSMakeRect(0, 0, size.width, size.height);
++    NSRect const termFrame = NSMakeRect(0, 0, MAX(size.width - scrollerWidth, 1), size.height);
++    TerminalView* view = [[TerminalView alloc] initWithFrame:termFrame
++                                                  fontFamily:s->fontFamily
++                                                    fontSize:s->fontSize
++                                                  renderMode:s->renderMode
++                                                       theme:s->theme
++                                              sshDestination:s->sshDestination
++                                                       shell:s->shell
++                                            workingDirectory:directory
++                                              showsScrollbar:s->showsScrollbar];
++    if (!view)
++        return nil;
++    [view setDelegate:self];
++
++    // With a scrollbar, the pane is a plain container holding the TerminalView (narrowed to leave
++    // room on the right) and the NSScroller as sibling subviews.
++    NSView* host = view;
++    if (s->showsScrollbar)
++    {
++        host = [[[NSView alloc] initWithFrame:hostFrame] autorelease];
++        [host setAutoresizesSubviews:YES];
++        [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++        [host addSubview:view];
++        [view attachScroller:host];
++    }
++    [host setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++
++    [_views setObject:view forKey:keyFor(session)];
++    [_hosts setObject:host forKey:keyFor(session)];
++    [view release];
++    return view;
++}
++
++- (void)discardPaneForSession:(uint64_t)session
++{
++    NSNumber* key = keyFor(session);
++    [[_hosts objectForKey:key] removeFromSuperview];
++    [[_views objectForKey:key] shutDown];
++    [_hosts removeObjectForKey:key];
++    [_views removeObjectForKey:key];
++}
++
++- (void)shutDownPanes
++{
++    NSArray* views = [_views allValues];
++    for (NSUInteger i = 0; i < [views count]; ++i)
++        [[views objectAtIndex:i] shutDown];
++}
++
++- (void)closeSession:(uint64_t)session
++{
++    int const panesLeft = contour_macos::workspace_close_session([self workspace], session);
++    [self discardPaneForSession:session];
++    if (panesLeft == 0)
++    {
++        [_window close];
++        return;
++    }
++    [self rebuildLayout];
++    [self focusActivePane];
++}
++
++// --- layout ---
++
++// Places the view for the subtree starting at nodes[*index] (see workspace_layout()) into parent
++// with the given frame, and advances *index past it. Split views are attached before the panes move
++// into them, so a pane that is already on screen never leaves the window on its way to its new place
++// (which would cost a GL pane its drawable).
++- (NSView*)placeNodes:(WorkspaceNode const*)nodes
++                count:(int)count
++                index:(int*)index
++                 into:(NSView*)parent
++                frame:(NSRect)frame
++{
++    if (*index >= count)
++        return nil;
++    WorkspaceNode const node = nodes[(*index)++];
++
++    if (node.kind == contour_macos::WorkspaceNode_Leaf)
++    {
++        NSView* host = [_hosts objectForKey:keyFor(node.sessionId)];
++        if (!host)
++            return nil;
++        if ([host superview] != parent)
++            [parent addSubview:host];
++        [host setFrame:frame];
++        return host;
++    }
++
++    BOOL const sideBySide = node.kind == contour_macos::WorkspaceNode_SideBySide;
++    PaneSplitView* split = [[[PaneSplitView alloc] initWithFrame:frame] autorelease];
++    [split setNodeId:node.paneId];
++    [split setVertical:sideBySide];
++    [split setDividerStyle:NSSplitViewDividerStyleThin];
++    [split setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++    [split setDelegate:self];
++    [parent addSubview:split];
++
++    NSSize const size = frame.size;
++    CGFloat const extent = sideBySide ? size.width : size.height;
++    CGFloat const available = MAX(extent - [split dividerThickness], 0);
++    CGFloat const firstExtent = floor(available * node.ratio + 0.5);
++    NSRect first = NSMakeRect(0, 0, size.width, size.height);
++    NSRect second = first;
++    if (sideBySide)
++    {
++        first.size.width = firstExtent;
++        second.size.width = available - firstExtent;
++    }
++    else
++    {
++        first.size.height = firstExtent;
++        second.size.height = available - firstExtent;
++    }
++    (void) [self placeNodes:nodes count:count index:index into:split frame:first];
++    (void) [self placeNodes:nodes count:count index:index into:split frame:second];
++    [split adjustSubviews];
++    return split;
++}
++
++// Replaces the window's view tree with one built from the workspace's current layout. Pane views
++// are reused, only the split views are new.
++- (void)rebuildLayout
++{
++    Workspace* const workspace = [self workspace];
++    int const count = contour_macos::workspace_layout(workspace, NULL, 0);
++    if (count <= 0)
++        return;
++    std::vector<WorkspaceNode> nodes(static_cast<size_t>(count));
++    (void) contour_macos::workspace_layout(workspace, &nodes[0], count);
++
++    _rebuilding = YES;
++    NSArray* previous = [[[_root subviews] copy] autorelease];
++    int index = 0;
++    NSView* top = [self placeNodes:&nodes[0] count:count index:&index into:_root frame:[_root bounds]];
++    [top setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++
++    // Panes left out of the layout (zoomed away) leave the window, as do the old split views. A pane
++    // that was the root's only child has moved into the new tree and stays.
++    NSArray* hosts = [_hosts allValues];
++    for (NSUInteger i = 0; i < [hosts count]; ++i)
++    {
++        NSView* host = [hosts objectAtIndex:i];
++        if (!top || ![host isDescendantOf:top])
++            [host removeFromSuperview];
++    }
++    for (NSUInteger i = 0; i < [previous count]; ++i)
++    {
++        NSView* old = [previous objectAtIndex:i];
++        if (old != top && [old superview] == _root)
++            [old removeFromSuperview];
++    }
++    _rebuilding = NO;
++
++    // A GL surface follows its view only when told: a pane moved to a new parent may keep its size.
++    NSArray* views = [_views allValues];
++    for (NSUInteger i = 0; i < [views count]; ++i)
++        if ([[views objectAtIndex:i] window] == _window)
++            [[views objectAtIndex:i] updateSurface];
++}
++
++- (void)focusActivePane
++{
++    TerminalView* view = [self activeView];
++    if (view && [_window firstResponder] != view)
++        [_window makeFirstResponder:view];
++    [self updateWindowTitle];
++}
++
++// The window shows the active pane's title. GL sessions get a trailing " — GL" so it is obvious which
++// backend a window is actually using; CPU sessions get no suffix to keep that case clean.
++- (void)updateWindowTitle
++{
++    TerminalView* view = [self activeView];
++    if (!view)
++        return;
++    NSString* title = [view paneTitle];
++    if (![title length])
++        title = @"contour";
++    if ([view usesOpenGL])
++        title = [title stringByAppendingString:[NSString stringWithUTF8String:" \xE2\x80\x94 GL"]];
++    [_window setTitle:title];
++}
++
++// The narrowest (side by side) or shortest (stacked) a pane may become, in view pixels.
++- (CGFloat)minimumExtentAcross:(BOOL)sideBySide
++{
++    int cellWidth = 0;
++    int cellHeight = 0;
++    int margin = 0;
++    [[self activeView] getCellWidth:&cellWidth height:&cellHeight margin:&margin];
++    if (cellWidth <= 0 || cellHeight <= 0)
++        return FallbackMinimumExtent;
++    if (sideBySide)
++    {
++        CGFloat const scrollerWidth = _settings->showsScrollbar ? [NSScroller scrollerWidth] : 0;
++        return 2 * margin + MinimumPaneColumns * cellWidth + scrollerWidth;
++    }
++    return 2 * margin + MinimumPaneLines * cellHeight;
++}
++
++// --- actions ---
++
++- (void)splitWith:(int)split
++{
++    TerminalView* active = [self activeView];
++    if (!active)
++        return;
++    uint64_t const activeSession = contour_macos::workspace_active_session([self workspace]);
++    NSView* activeHost = [_hosts objectForKey:keyFor(activeSession)];
++    if (!activeHost)
++        return;
++    BOOL const sideBySide = split == contour_macos::WorkspaceSplit_SideBySide;
++    NSSize const size = [activeHost frame].size;
++    CGFloat const extent = sideBySide ? size.width : size.height;
++    CGFloat const divider = 1;
++    if (extent < 2 * [self minimumExtentAcross:sideBySide] + divider)
++    {
++        NSBeep();
++        return;
++    }
++
++    NSString* directory = [active spawnDirectory];
++    uint64_t const session = contour_macos::workspace_split([self workspace], split);
++    if (!session)
++        return;
++
++    NSSize half = size;
++    if (sideBySide)
++        half.width = floor((size.width - divider) / 2);
++    else
++        half.height = floor((size.height - divider) / 2);
++    if (![self addPaneForSession:session size:half workingDirectory:directory])
++    {
++        (void) contour_macos::workspace_close_session([self workspace], session);
++        NSBeep();
++    }
++    [self rebuildLayout];
++    [self focusActivePane];
++}
++
++- (void)splitVertically:(id)sender
++{
++    (void) sender;
++    [self splitWith:contour_macos::WorkspaceSplit_SideBySide];
++}
++
++- (void)splitHorizontally:(id)sender
++{
++    (void) sender;
++    [self splitWith:contour_macos::WorkspaceSplit_Stacked];
++}
++
++- (void)closePane:(id)sender
++{
++    (void) sender;
++    uint64_t const session = contour_macos::workspace_active_session([self workspace]);
++    if (session)
++        [self closeSession:session];
++}
++
++- (void)closeWindow:(id)sender
++{
++    (void) sender;
++    [_window close];
++}
++
++// Moving the active pane while zoomed carries the zoom along, so the layout changes too.
++- (void)selectPaneInDirection:(int)direction
++{
++    Workspace* const workspace = [self workspace];
++    uint64_t const before = contour_macos::workspace_active_session(workspace);
++    if (contour_macos::workspace_focus_direction(workspace, direction) == before)
++        return;
++    if (contour_macos::workspace_is_zoomed(workspace))
++        [self rebuildLayout];
++    [self focusActivePane];
++}
++
++- (void)cycleBy:(int)step
++{
++    Workspace* const workspace = [self workspace];
++    uint64_t const before = contour_macos::workspace_active_session(workspace);
++    if (contour_macos::workspace_cycle(workspace, step) == before)
++        return;
++    if (contour_macos::workspace_is_zoomed(workspace))
++        [self rebuildLayout];
++    [self focusActivePane];
++}
++
++- (void)selectNextPane:(id)sender
++{
++    (void) sender;
++    [self cycleBy:1];
++}
++
++- (void)selectPreviousPane:(id)sender
++{
++    (void) sender;
++    [self cycleBy:-1];
++}
++
++- (void)selectPaneLeft:(id)sender
++{
++    (void) sender;
++    [self selectPaneInDirection:contour_macos::WorkspaceDirection_Left];
++}
++
++- (void)selectPaneRight:(id)sender
++{
++    (void) sender;
++    [self selectPaneInDirection:contour_macos::WorkspaceDirection_Right];
++}
++
++- (void)selectPaneAbove:(id)sender
++{
++    (void) sender;
++    [self selectPaneInDirection:contour_macos::WorkspaceDirection_Up];
++}
++
++- (void)selectPaneBelow:(id)sender
++{
++    (void) sender;
++    [self selectPaneInDirection:contour_macos::WorkspaceDirection_Down];
++}
++
++- (void)togglePaneZoom:(id)sender
++{
++    (void) sender;
++    (void) contour_macos::workspace_toggle_zoom([self workspace]);
++    [self rebuildLayout];
++    [self focusActivePane];
++}
++
++// Traditional (borderless-window, 10.6-compatible) full screen, the iTerm2 (2014) approach: no 10.7
++// toggleFullScreen:, no NSView enterFullScreenMode:. Enter: save the window frame + style mask, switch
++// the window to a borderless mask sized to the whole screen, and auto-hide the dock + menu bar via
++// presentation options. Exit: restore all three. The panes follow the window's resize.
++- (void)toggleTraditionalFullScreen:(id)sender
++{
++    (void) sender;
++    if (!_fullScreen)
++    {
++        _savedWindowFrame = [_window frame];
++        _savedStyleMask = [_window styleMask];
++        [_window setStyleMask:NSBorderlessWindowMask];
++        [_window setFrame:[[_window screen] frame] display:YES];
++        [NSApp setPresentationOptions:(NSApplicationPresentationAutoHideDock
++                                       | NSApplicationPresentationAutoHideMenuBar)];
++        _fullScreen = YES;
++    }
++    else
++    {
++        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
++        [_window setStyleMask:_savedStyleMask];
++        [_window setFrame:_savedWindowFrame display:YES];
++        _fullScreen = NO;
++    }
++    // A borderless window is not key by default; make ours key and the pane first responder so input
++    // keeps working.
++    [_window makeKeyAndOrderFront:nil];
++    TerminalView* view = [self activeView];
++    if (view)
++        [_window makeFirstResponder:view];
++}
++
++- (BOOL)validateMenuItem:(NSMenuItem*)item
++{
++    Workspace* const workspace = [self workspace];
++    SEL const action = [item action];
++    BOOL const multiplePanes = contour_macos::workspace_pane_count(workspace) > 1;
++    if (action == @selector(togglePaneZoom:))
++    {
++        [item setState:(contour_macos::workspace_is_zoomed(workspace) ? NSOnState : NSOffState)];
++        return multiplePanes;
++    }
++    if (action == @selector(selectNextPane:) || action == @selector(selectPreviousPane:)
++        || action == @selector(selectPaneLeft:) || action == @selector(selectPaneRight:)
++        || action == @selector(selectPaneAbove:) || action == @selector(selectPaneBelow:))
++        return multiplePanes;
++    return YES;
++}
++
++// --- TerminalViewDelegate ---
++
++- (void)terminalViewDidClose:(TerminalView*)view
++{
++    uint64_t const session = [self sessionOfView:view];
++    if (session)
++        [self closeSession:session];
++}
++
++- (void)terminalViewDidBecomeActive:(TerminalView*)view
++{
++    uint64_t const session = [self sessionOfView:view];
++    if (!session)
++        return;
++    contour_macos::workspace_activate_session([self workspace], session);
++    [self updateWindowTitle];
++}
++
++- (void)terminalViewTitleDidChange:(TerminalView*)view
++{
++    if (view == [self activeView])
++        [self updateWindowTitle];
++}
++
++// --- NSWindowDelegate ---
++
++- (void)windowWillClose:(NSNotification*)note
++{
++    (void) note;
++    if (_fullScreen)
++    {
++        [NSApp setPresentationOptions:NSApplicationPresentationDefault];
++        _fullScreen = NO;
++    }
++    [self shutDownPanes];
++    [_window setDelegate:nil];
++    [self autorelease];
++}
++
++- (void)windowDidBecomeKey:(NSNotification*)note
++{
++    (void) note;
++    [[self activeView] setTerminalFocused:YES];
++}
++
++- (void)windowDidResignKey:(NSNotification*)note
++{
++    (void) note;
++    [[self activeView] setTerminalFocused:NO];
++}
++
++// --- NSSplitViewDelegate ---
++
++// A divider drag (or a window resize) changed a split's proportions: record them, so a later rebuild
++// keeps them.
++- (void)splitViewDidResizeSubviews:(NSNotification*)note
++{
++    if (_rebuilding)
++        return;
++    PaneSplitView* split = (PaneSplitView*) [note object];
++    NSArray* subviews = [split subviews];
++    if ([subviews count] != 2)
++        return;
++    NSSize const total = [split bounds].size;
++    NSSize const first = [[subviews objectAtIndex:0] frame].size;
++    BOOL const sideBySide = [split isVertical];
++    CGFloat const available = (sideBySide ? total.width : total.height) - [split dividerThickness];
++    if (available <= 0)
++        return;
++    contour_macos::workspace_set_ratio(
++        [self workspace], [split nodeId], (sideBySide ? first.width : first.height) / available);
++}
++
++- (CGFloat)splitView:(NSSplitView*)splitView
++    constrainMinCoordinate:(CGFloat)proposedMinimum
++               ofSubviewAt:(NSInteger)dividerIndex
++{
++    (void) dividerIndex;
++    return MAX(proposedMinimum, [self minimumExtentAcross:[splitView isVertical]]);
++}
++
++- (CGFloat)splitView:(NSSplitView*)splitView
++    constrainMaxCoordinate:(CGFloat)proposedMaximum
++               ofSubviewAt:(NSInteger)dividerIndex
++{
++    (void) dividerIndex;
++    NSSize const total = [splitView bounds].size;
++    BOOL const sideBySide = [splitView isVertical];
++    CGFloat const extent = sideBySide ? total.width : total.height;
++    return MIN(proposedMaximum,
++               extent - [splitView dividerThickness] - [self minimumExtentAcross:sideBySide]);
++}
++
++// Snaps a dragged divider so the pane before it holds a whole number of cells.
++- (CGFloat)splitView:(NSSplitView*)splitView
++    constrainSplitPosition:(CGFloat)proposedPosition
++               ofSubviewAt:(NSInteger)dividerIndex
++{
++    (void) dividerIndex;
++    int cellWidth = 0;
++    int cellHeight = 0;
++    int margin = 0;
++    [[self activeView] getCellWidth:&cellWidth height:&cellHeight margin:&margin];
++    BOOL const sideBySide = [splitView isVertical];
++    int const cell = sideBySide ? cellWidth : cellHeight;
++    if (cell <= 0)
++        return proposedPosition;
++    CGFloat const chrome = 2 * margin + (sideBySide && _settings->showsScrollbar ? [NSScroller scrollerWidth] : 0);
++    CGFloat const snapped = chrome + floor((proposedPosition - chrome) / cell + 0.5) * cell;
++    NSSize const total = [splitView bounds].size;
++    CGFloat const extent = sideBySide ? total.width : total.height;
++    CGFloat const minimum = [self minimumExtentAcross:sideBySide];
++    CGFloat const maximum = extent - [splitView dividerThickness] - minimum;
++    return MAX(minimum, MIN(snapped, maximum));
++}
++
++// The thin divider is one pixel wide; let a few pixels either side of it start a drag.
++- (NSRect)splitView:(NSSplitView*)splitView
++        effectiveRect:(NSRect)proposedEffectiveRect
++         forDrawnRect:(NSRect)drawnRect
++     ofDividerAtIndex:(NSInteger)dividerIndex
++{
++    (void) proposedEffectiveRect;
++    (void) dividerIndex;
++    return [splitView isVertical] ? NSInsetRect(drawnRect, -DividerGrabMargin, 0)
++                                  : NSInsetRect(drawnRect, 0, -DividerGrabMargin);
++}
++
++@end
+diff --git a/src/contour_macos/main.mm b/src/contour_macos/main.mm
+index 2716aa056..9d249372f 100644
+--- a/src/contour_macos/main.mm
++++ b/src/contour_macos/main.mm
+@@ -3,7 +3,7 @@
+ // Objective-C++ app entry point, compiled by gcc-4.2 (C++98) — no C++11, no ObjC blocks,
+ // no @{}/@[]/@() literal sugar.
+ 
+-#import <contour_macos/TerminalView.h>
++#import <contour_macos/TerminalWindowController.h>
+ 
+ #import <AppKit/AppKit.h>
+ 
+@@ -18,17 +18,6 @@ static NSString* configuredFontFamily(void)
+     return family ? family : @"Menlo";
+ }
+ 
+-// A window that can still become key/main while borderless, which is required for traditional
+-// full screen (the window switches to NSBorderlessWindowMask). A plain NSWindow refuses key status
+-// when borderless, which would make the full-screen window unfocusable.
+-@interface ContourWindow: NSWindow
+-@end
+-
+-@implementation ContourWindow
+-- (BOOL)canBecomeKeyWindow { return YES; }
+-- (BOOL)canBecomeMainWindow { return YES; }
+-@end
+-
+ // Application delegate: owns the terminal windows and the menu bar, quits on last-window-close.
+ @interface ContourAppDelegate: NSObject <NSApplicationDelegate>
+ - (void)newWindow:(id)sender;
+@@ -39,18 +28,6 @@ static NSString* configuredFontFamily(void)
+ 
+ - (void)openTerminalWindow
+ {
+-    NSRect const frame = NSMakeRect(0, 0, 720, 432);
+-    NSUInteger const style = NSTitledWindowMask | NSClosableWindowMask | NSMiniaturizableWindowMask
+-                             | NSResizableWindowMask;
+-    NSWindow* window = [[ContourWindow alloc] initWithContentRect:frame
+-                                                        styleMask:style
+-                                                          backing:NSBackingStoreBuffered
+-                                                            defer:NO];
+-    // The initial title is set by the view from the working directory once it is placed in the
+-    // window (viewDidMoveToWindow); this is just a placeholder for the brief moment before that.
+-    [window setTitle:@"contour"];
+-    [window setReleasedWhenClosed:YES];
+-
+     // Settings resolution order (highest priority first): environment variable, then the persisted
+     // NSUserDefaults value, then the built-in default. NSUserDefaults lives in
+     // ~/Library/Preferences/org.contourterminal.Contour.plist and is editable with the `defaults`
+@@ -106,40 +83,16 @@ static NSString* configuredFontFamily(void)
+     else
+         showsScrollbar = [defaults boolForKey:@"scrollbar"];
+ 
+-    // With a scrollbar, the window's actual content host is a plain NSView holding TerminalView
+-    // (narrowed to leave room on the right) and the NSScroller as sibling subviews -- the same
+-    // structure mlterm's Cocoa frontend uses (MLTermView + NSScroller both added to the window's
+-    // contentView, never an NSScrollView/documentView: our "content" is a fixed-size composited
+-    // page plus a separate scrollback ring buffer, not a literal tall view to scroll within).
+-    CGFloat const scrollerWidth = showsScrollbar ? [NSScroller scrollerWidth] : 0;
+-    NSRect const termFrame =
+-        NSMakeRect(0, 0, frame.size.width - scrollerWidth, frame.size.height);
+-    TerminalView* view = [[TerminalView alloc] initWithFrame:termFrame
+-                                                  fontFamily:fontFamily
+-                                                    fontSize:fontSize
+-                                                  renderMode:renderMode
+-                                                       theme:theme
+-                                              sshDestination:sshDestination
+-                                                       shell:shell
+-                                              showsScrollbar:showsScrollbar];
+-    if (view)
+-    {
+-        if (showsScrollbar)
+-        {
+-            NSView* container = [[NSView alloc] initWithFrame:frame];
+-            [view setFrameOrigin:NSMakePoint(0, 0)];
+-            [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+-            [container addSubview:view];
+-            [view attachScroller:container];
+-            [window setContentView:container];
+-            [container release];
+-        }
+-        else
+-            [window setContentView:view];
+-        [view release];
+-    }
+-    [window center];
+-    [window makeKeyAndOrderFront:nil];
++    TerminalSettings* settings = [[TerminalSettings alloc] initWithFontFamily:fontFamily
++                                                                     fontSize:fontSize
++                                                                   renderMode:renderMode
++                                                                        theme:theme
++                                                               sshDestination:sshDestination
++                                                                        shell:shell
++                                                               showsScrollbar:showsScrollbar];
++    if (![TerminalWindowController openWindowWithSettings:settings])
++        NSLog(@"contour: could not start a terminal session");
++    [settings release];
+ }
+ 
+ - (void)newWindow:(id)sender
+@@ -206,9 +159,23 @@ static NSString* configuredFontFamily(void)
+ 
+ @end
+ 
+-// Builds a minimal standard menu bar: application menu (Quit), Shell (New/Close), Edit
+-// (Copy/Paste/Select All). Copy/Paste/Select All target the first responder (the focused
+-// TerminalView), which implements copy:/paste:/selectAll:.
++static NSMenuItem* addMenuItem(NSMenu* menu, NSString* title, SEL action, NSString* key, NSUInteger modifiers)
++{
++    NSMenuItem* item = [menu addItemWithTitle:title action:action keyEquivalent:key];
++    [item setKeyEquivalentModifierMask:modifiers];
++    return item;
++}
++
++static NSString* functionKey(unichar key)
++{
++    return [NSString stringWithCharacters:&key length:1];
++}
++
++// Builds a minimal standard menu bar: application menu (Quit), Shell (New/Split/Close), Edit
++// (Copy/Paste/Select All), View (full screen, pane selection and zoom), Window. Actions without a
++// target go to the first responder: the focused TerminalView implements copy:/paste:/selectAll:, and
++// the pane and window actions reach the window's TerminalWindowController (its delegate) through the
++// responder chain.
+ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+ {
+     NSMenu* menubar = [[NSMenu alloc] init];
+@@ -237,9 +204,12 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+                                                action:@selector(newWindow:)
+                                         keyEquivalent:@"n"];
+     [newItem setTarget:delegate];
+-    [shellMenu addItemWithTitle:@"Close Window"
+-                         action:@selector(performClose:)
+-                  keyEquivalent:@"w"];
++    [shellMenu addItem:[NSMenuItem separatorItem]];
++    addMenuItem(shellMenu, @"Split Vertically", @selector(splitVertically:), @"d", NSCommandKeyMask);
++    addMenuItem(shellMenu, @"Split Horizontally", @selector(splitHorizontally:), @"D", NSCommandKeyMask);
++    [shellMenu addItem:[NSMenuItem separatorItem]];
++    addMenuItem(shellMenu, @"Close", @selector(closePane:), @"w", NSCommandKeyMask);
++    addMenuItem(shellMenu, @"Close Window", @selector(closeWindow:), @"W", NSCommandKeyMask);
+     [shellMenu release];
+     [shellItem release];
+ 
+@@ -254,9 +224,8 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+     [editMenu release];
+     [editItem release];
+ 
+-    // View menu. Toggle Full Screen targets the first responder (the focused TerminalView, which
+-    // implements toggleTraditionalFullScreen:). Cmd+Ctrl+F is the conventional macOS shortcut; it is set as
+-    // Cmd+F with the Control modifier mask.
++    // View menu. Toggle Full Screen reaches the window controller (toggleTraditionalFullScreen:).
++    // Cmd+Ctrl+F is the conventional macOS shortcut; it is set as Cmd+F with the Control modifier mask.
+     NSMenuItem* viewItem = [[NSMenuItem alloc] init];
+     [menubar addItem:viewItem];
+     NSMenu* viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+@@ -265,6 +234,20 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+                                              action:@selector(toggleTraditionalFullScreen:)
+                                       keyEquivalent:@"f"];
+     [fsItem setKeyEquivalentModifierMask:(NSCommandKeyMask | NSControlKeyMask)];
++    [viewMenu addItem:[NSMenuItem separatorItem]];
++    addMenuItem(viewMenu, @"Select Next Pane", @selector(selectNextPane:), @"]", NSCommandKeyMask);
++    addMenuItem(viewMenu, @"Select Previous Pane", @selector(selectPreviousPane:), @"[", NSCommandKeyMask);
++    NSUInteger const paneArrowMask = NSCommandKeyMask | NSAlternateKeyMask;
++    addMenuItem(viewMenu, @"Select Pane Above", @selector(selectPaneAbove:), functionKey(NSUpArrowFunctionKey),
++                paneArrowMask);
++    addMenuItem(viewMenu, @"Select Pane Below", @selector(selectPaneBelow:),
++                functionKey(NSDownArrowFunctionKey), paneArrowMask);
++    addMenuItem(viewMenu, @"Select Pane Left", @selector(selectPaneLeft:), functionKey(NSLeftArrowFunctionKey),
++                paneArrowMask);
++    addMenuItem(viewMenu, @"Select Pane Right", @selector(selectPaneRight:),
++                functionKey(NSRightArrowFunctionKey), paneArrowMask);
++    [viewMenu addItem:[NSMenuItem separatorItem]];
++    addMenuItem(viewMenu, @"Zoom Pane", @selector(togglePaneZoom:), @"\r", NSCommandKeyMask | NSShiftKeyMask);
+     [viewMenu release];
+     [viewItem release];
+ 
+-- 
+2.43.0
+

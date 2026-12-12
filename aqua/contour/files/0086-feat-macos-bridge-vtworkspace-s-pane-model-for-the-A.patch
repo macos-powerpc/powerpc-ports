@@ -1,0 +1,595 @@
+From d263093accc2279624dcce0efaa53c07d645d48d Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 9 Dec 2026 14:19:21 +0000
+Subject: [PATCH 86/88] feat(macos): bridge vtworkspace's pane model for the
+ AppKit frontend
+
+The split-pane window needs a model of its pane tree: splitting, closing (the
+sibling absorbs the space), focus by direction, zoom and split ratios.
+Upstream's Qt-free vtworkspace::SessionModel already has all of it, so the
+frontend uses that rather than growing its own.
+
+The .mm files cannot include engine headers (the engine uses `id` as an
+identifier), so WorkspaceBridge wraps one SessionModel (one window, one tab)
+in a C-style API over an opaque handle, the same way SessionBridge wraps a
+session. The visible layout comes back as a preorder list of plain nodes
+(kind, pane id, session id, ratio); the window controller rebuilds its view
+tree from it. Model events are not forwarded: the caller re-reads the model
+after every call.
+
+contour_macos_workspace_test drives the bridge headless through splits,
+focus by direction, cycling, ratios, zoom, and closing down to no panes. It
+prints a revision/build-time fingerprint first.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt      |   7 +
+ src/contour_macos/WorkspaceBridge.cpp | 288 ++++++++++++++++++++++++++
+ src/contour_macos/WorkspaceBridge.h   |  89 ++++++++
+ src/contour_macos/workspace_test.cpp  | 131 ++++++++++++
+ 4 files changed, 515 insertions(+)
+ create mode 100644 src/contour_macos/WorkspaceBridge.cpp
+ create mode 100644 src/contour_macos/WorkspaceBridge.h
+ create mode 100644 src/contour_macos/workspace_test.cpp
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 3d73b28c0..9c0bd73ba 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -14,6 +14,7 @@ set(_header_files
+     StubRenderTarget.h
+     TerminalSession.h
+     Themes.h
++    WorkspaceBridge.h
+ )
+ 
+ set(_source_files
+@@ -22,6 +23,7 @@ set(_source_files
+     SoftwareRenderTarget.cpp
+     TerminalSession.cpp
+     Themes.cpp
++    WorkspaceBridge.cpp
+ )
+ 
+ # The GL 2.0 backend is pure C++ (it only calls gl*; it assumes a context is current) and needs
+@@ -79,6 +81,11 @@ add_executable(contour_macos_render_probe render_probe.cpp)
+ target_link_libraries(contour_macos_render_probe PRIVATE contour_macos)
+ target_compile_options(contour_macos_render_probe PRIVATE ${_contour_macos_warn_opts})
+ 
++# Headless checks of the split-pane model bridge (no window server needed).
++add_executable(contour_macos_workspace_test workspace_test.cpp)
++target_link_libraries(contour_macos_workspace_test PRIVATE contour_macos)
++target_compile_options(contour_macos_workspace_test PRIVATE ${_contour_macos_warn_opts})
++
+ if(APPLE)
+     add_executable(contour_macos_render_test render_test.cpp)
+     target_link_libraries(contour_macos_render_test PRIVATE contour_macos)
+diff --git a/src/contour_macos/WorkspaceBridge.cpp b/src/contour_macos/WorkspaceBridge.cpp
+new file mode 100644
+index 000000000..2eac7e715
+--- /dev/null
++++ b/src/contour_macos/WorkspaceBridge.cpp
+@@ -0,0 +1,288 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Engine side of the split-pane bridge: one vtworkspace::SessionModel holding one window with one
++// tab, whose pane tree the AppKit window controller mirrors with nested NSSplitViews.
++
++#include <contour_macos/WorkspaceBridge.h>
++
++#include <vtworkspace/ModelEvents.hpp>
++#include <vtworkspace/SessionModel.hpp>
++
++#include <algorithm>
++#include <array>
++#include <optional>
++#include <span>
++#include <utility>
++#include <vector>
++
++namespace contour_macos
++{
++
++namespace
++{
++    using vtworkspace::FocusDirection;
++    using vtworkspace::Pane;
++    using vtworkspace::PaneId;
++    using vtworkspace::SessionId;
++    using vtworkspace::SplitState;
++    using vtworkspace::Tab;
++    using vtworkspace::TabId;
++    using vtworkspace::WindowId;
++
++    /// The controller re-reads the model after every call, so no change needs announcing.
++    class SilentModelEvents final: public vtworkspace::ModelEvents
++    {
++      public:
++        void tabAdded(WindowId, TabId, int) override {}
++        void tabClosed(WindowId, TabId, int) override {}
++        void tabMoved(WindowId, TabId, int, int) override {}
++        void activeTabChanged(WindowId, TabId, int) override {}
++        void paneSplit(TabId, PaneId, PaneId) override {}
++        void paneClosed(TabId, PaneId, PaneId) override {}
++        void activePaneChanged(TabId, PaneId) override {}
++        void paneRatioChanged(TabId, PaneId, double) override {}
++        void tabTitleChanged(TabId) override {}
++        void tabColorChanged(TabId) override {}
++    };
++
++    struct SplitMapping
++    {
++        WorkspaceSplit split;
++        SplitState state;
++        WorkspaceNodeKind kind;
++    };
++
++    constexpr auto SplitMappings = std::array {
++        SplitMapping { WorkspaceSplit_SideBySide, SplitState::Vertical, WorkspaceNode_SideBySide },
++        SplitMapping { WorkspaceSplit_Stacked, SplitState::Horizontal, WorkspaceNode_Stacked },
++    };
++
++    constexpr auto Directions = std::array {
++        FocusDirection::Left,
++        FocusDirection::Right,
++        FocusDirection::Up,
++        FocusDirection::Down,
++    };
++
++    [[nodiscard]] std::optional<SplitState> splitStateFor(int split) noexcept
++    {
++        auto const found =
++            std::ranges::find_if(SplitMappings, [split](SplitMapping const& m) { return m.split == split; });
++        if (found == SplitMappings.end())
++            return std::nullopt;
++        return found->state;
++    }
++
++    [[nodiscard]] WorkspaceNodeKind nodeKindFor(SplitState state) noexcept
++    {
++        auto const found = std::ranges::find(SplitMappings, state, &SplitMapping::state);
++        return found == SplitMappings.end() ? WorkspaceNode_Leaf : found->kind;
++    }
++
++    [[nodiscard]] std::optional<FocusDirection> focusDirectionFor(int direction) noexcept
++    {
++        if (direction < 0 || std::cmp_greater_equal(direction, Directions.size()))
++            return std::nullopt;
++        return Directions[static_cast<size_t>(direction)];
++    }
++
++    void appendPreorder(Pane const& node, std::vector<WorkspaceNode>& out)
++    {
++        if (node.isLeaf())
++        {
++            out.push_back(WorkspaceNode { .kind = WorkspaceNode_Leaf,
++                                          .paneId = node.id().value,
++                                          .sessionId = node.session().value,
++                                          .ratio = 1.0 });
++            return;
++        }
++        out.push_back(WorkspaceNode { .kind = nodeKindFor(node.splitState()),
++                                      .paneId = node.id().value,
++                                      .sessionId = 0,
++                                      .ratio = node.ratio() });
++        appendPreorder(*node.first(), out);
++        appendPreorder(*node.second(), out);
++    }
++
++    [[nodiscard]] std::vector<Pane*> leavesInOrder(Pane& root)
++    {
++        auto leaves = std::vector<Pane*> {};
++        root.walkTree([&leaves](Pane& node) {
++            if (node.isLeaf())
++                leaves.push_back(&node);
++        });
++        return leaves;
++    }
++} // namespace
++
++/// One window's pane tree: a SessionModel with a single window and a single tab.
++class Workspace
++{
++  public:
++    Workspace():
++        _model { _events, [this] { return SessionId { _nextSession++ }; } },
++        _window { _model.createWindow()->id() },
++        _tab { _model.createTab(_window)->id() }
++    {
++    }
++
++    [[nodiscard]] Tab* tab() const noexcept { return _model.findTab(_tab); }
++
++    [[nodiscard]] uint64_t activeSession() const noexcept
++    {
++        auto const* const t = tab();
++        return t ? t->activePane()->session().value : 0;
++    }
++
++    [[nodiscard]] uint64_t split(SplitState state)
++    {
++        auto const* const leaf = _model.splitActivePane(_tab, state);
++        return leaf ? leaf->session().value : 0;
++    }
++
++    [[nodiscard]] int close(uint64_t session)
++    {
++        auto const [window, owner, leaf] = _model.findSessionLeaf(SessionId { session });
++        if (window && owner && leaf)
++            _model.closePane(window->id(), owner->id(), leaf->id());
++        auto const* const t = tab();
++        return t ? t->paneCount() : 0;
++    }
++
++    void activate(uint64_t session)
++    {
++        auto const* const t = tab();
++        if (!t)
++            return;
++        if (auto const* const leaf = t->rootPane()->findLeaf(SessionId { session }))
++            _model.setActivePane(_tab, leaf->id());
++    }
++
++    [[nodiscard]] uint64_t focus(FocusDirection direction)
++    {
++        if (tab())
++            _model.focusDirection(_tab, direction);
++        return activeSession();
++    }
++
++    [[nodiscard]] uint64_t cycle(int step)
++    {
++        auto* const t = tab();
++        if (!t)
++            return 0;
++        auto const leaves = leavesInOrder(*t->rootPane());
++        auto const count = static_cast<int>(leaves.size());
++        auto const current = static_cast<int>(std::ranges::find(leaves, t->activePane()) - leaves.begin());
++        auto const next = ((current + step) % count + count) % count;
++        _model.setActivePane(_tab, leaves[static_cast<size_t>(next)]->id());
++        return activeSession();
++    }
++
++    void setRatio(uint64_t splitPane, double ratio)
++    {
++        if (tab())
++            _model.setPaneRatio(_tab, PaneId { splitPane }, ratio);
++    }
++
++    [[nodiscard]] bool toggleZoom()
++    {
++        if (!tab())
++            return false;
++        _model.toggleActivePaneZoom(_tab);
++        return isZoomed();
++    }
++
++    [[nodiscard]] bool isZoomed() const noexcept
++    {
++        auto const* const t = tab();
++        return t && t->isZoomed();
++    }
++
++    [[nodiscard]] std::vector<WorkspaceNode> layout() const
++    {
++        auto nodes = std::vector<WorkspaceNode> {};
++        if (auto const* const t = tab())
++            appendPreorder(*t->layoutRoot(), nodes);
++        return nodes;
++    }
++
++  private:
++    uint64_t _nextSession = 1;
++    SilentModelEvents _events;
++    vtworkspace::SessionModel _model;
++    WindowId _window;
++    TabId _tab;
++};
++
++Workspace* workspace_create()
++{
++    return new Workspace();
++}
++
++void workspace_destroy(Workspace* workspace)
++{
++    delete workspace;
++}
++
++uint64_t workspace_active_session(Workspace const* workspace)
++{
++    return workspace->activeSession();
++}
++
++int workspace_pane_count(Workspace const* workspace)
++{
++    auto const* const t = workspace->tab();
++    return t ? t->paneCount() : 0;
++}
++
++uint64_t workspace_split(Workspace* workspace, int split)
++{
++    auto const state = splitStateFor(split);
++    return state ? workspace->split(*state) : 0;
++}
++
++int workspace_close_session(Workspace* workspace, uint64_t session)
++{
++    return workspace->close(session);
++}
++
++void workspace_activate_session(Workspace* workspace, uint64_t session)
++{
++    workspace->activate(session);
++}
++
++uint64_t workspace_focus_direction(Workspace* workspace, int direction)
++{
++    auto const focus = focusDirectionFor(direction);
++    return focus ? workspace->focus(*focus) : workspace->activeSession();
++}
++
++uint64_t workspace_cycle(Workspace* workspace, int step)
++{
++    return workspace->cycle(step);
++}
++
++void workspace_set_ratio(Workspace* workspace, uint64_t splitPaneId, double ratio)
++{
++    workspace->setRatio(splitPaneId, ratio);
++}
++
++int workspace_toggle_zoom(Workspace* workspace)
++{
++    return workspace->toggleZoom() ? 1 : 0;
++}
++
++int workspace_is_zoomed(Workspace const* workspace)
++{
++    return workspace->isZoomed() ? 1 : 0;
++}
++
++int workspace_layout(Workspace const* workspace, WorkspaceNode* out, int capacity)
++{
++    auto const nodes = workspace->layout();
++    auto const writable = std::min(nodes.size(), static_cast<size_t>(std::max(capacity, 0)));
++    std::ranges::copy(std::span(nodes).first(writable), out);
++    return static_cast<int>(nodes.size());
++}
++
++} // namespace contour_macos
+diff --git a/src/contour_macos/WorkspaceBridge.h b/src/contour_macos/WorkspaceBridge.h
+new file mode 100644
+index 000000000..0981f7c13
+--- /dev/null
++++ b/src/contour_macos/WorkspaceBridge.h
+@@ -0,0 +1,89 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// Engine-free bridge to vtworkspace's split-pane model, for the Objective-C++ window controller.
++// Same rules as SessionBridge.h: included by .mm files that may be built at -std=gnu++98 (or by
++// gcc-4.2), so it stays strictly C++98-clean and exposes only an opaque handle, plain enums and a
++// plain struct.
++
++#include <stdint.h>
++
++namespace contour_macos
++{
++
++class Workspace; // opaque to the .mm side
++
++/// How a pane is split. SideBySide puts the new pane to the right (vertical divider); Stacked puts
++/// it below (horizontal divider).
++enum WorkspaceSplit
++{
++    WorkspaceSplit_SideBySide = 1,
++    WorkspaceSplit_Stacked = 2,
++};
++
++enum WorkspaceDirection
++{
++    WorkspaceDirection_Left = 0,
++    WorkspaceDirection_Right = 1,
++    WorkspaceDirection_Up = 2,
++    WorkspaceDirection_Down = 3,
++};
++
++enum WorkspaceNodeKind
++{
++    WorkspaceNode_Leaf = 0,
++    WorkspaceNode_SideBySide = 1,
++    WorkspaceNode_Stacked = 2,
++};
++
++/// One node of the visible layout, as listed by workspace_layout(): a split node is followed by its
++/// first child's subtree, then its second child's.
++struct WorkspaceNode
++{
++    int kind;           ///< a WorkspaceNodeKind
++    uint64_t paneId;    ///< identifies a split node to workspace_set_ratio()
++    uint64_t sessionId; ///< leaves only; 0 for split nodes
++    double ratio;       ///< split nodes only: the first child's share of the extent
++};
++
++/// Creates a workspace holding one pane. Session ids are allocated by the workspace, from 1.
++Workspace* workspace_create();
++void workspace_destroy(Workspace* workspace);
++
++/// The session of the active pane, or 0 once the last pane is closed.
++uint64_t workspace_active_session(Workspace const* workspace);
++
++/// Number of panes, or 0 once the last pane is closed.
++int workspace_pane_count(Workspace const* workspace);
++
++/// Splits the active pane (a WorkspaceSplit value). The new pane becomes active and any zoom is
++/// dropped. Returns the new pane's session id, or 0 if nothing was split.
++uint64_t workspace_split(Workspace* workspace, int split);
++
++/// Closes the pane showing @p session. Returns the number of panes left (0 = the last one closed).
++int workspace_close_session(Workspace* workspace, uint64_t session);
++
++/// Makes the pane showing @p session active. Unknown sessions are ignored.
++void workspace_activate_session(Workspace* workspace, uint64_t session);
++
++/// Moves the active pane to its neighbour in @p direction (a WorkspaceDirection value). Returns the
++/// active session afterwards (unchanged if there is no neighbour that way).
++uint64_t workspace_focus_direction(Workspace* workspace, int direction);
++
++/// Moves the active pane @p step places through the panes in layout order (left/top first), wrapping
++/// around. Returns the active session afterwards.
++uint64_t workspace_cycle(Workspace* workspace, int step);
++
++/// Records the first child's share of split node @p splitPaneId (a WorkspaceNode::paneId).
++void workspace_set_ratio(Workspace* workspace, uint64_t splitPaneId, double ratio);
++
++/// Toggles whether the active pane alone fills the window. Returns 1 if zoomed afterwards.
++int workspace_toggle_zoom(Workspace* workspace);
++int workspace_is_zoomed(Workspace const* workspace);
++
++/// Writes the visible layout (the zoomed pane alone while zoomed) to @p out, preorder, up to
++/// @p capacity nodes. Returns the node count, which may exceed @p capacity (then call again with a
++/// larger buffer). Returns 0 once the last pane is closed.
++int workspace_layout(Workspace const* workspace, WorkspaceNode* out, int capacity);
++
++} // namespace contour_macos
+diff --git a/src/contour_macos/workspace_test.cpp b/src/contour_macos/workspace_test.cpp
+new file mode 100644
+index 000000000..269025558
+--- /dev/null
++++ b/src/contour_macos/workspace_test.cpp
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Headless checks of the split-pane bridge (WorkspaceBridge) the window controller drives. Needs no
++// window server: run it over ssh. Exits non-zero on the first failed expectation.
++
++#include <contour_macos/WorkspaceBridge.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <format>
++#include <string>
++#include <vector>
++
++#define WORKSPACE_TEST_REVISION 1
++
++using namespace contour_macos;
++
++namespace
++{
++int failures = 0;
++
++void expect(bool ok, std::string const& what)
++{
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
++    if (!ok)
++        ++failures;
++}
++
++std::vector<WorkspaceNode> layoutOf(Workspace const* ws)
++{
++    auto nodes = std::vector<WorkspaceNode>(1);
++    auto const count = workspace_layout(ws, nodes.data(), 1);
++    nodes.resize(static_cast<size_t>(count));
++    (void) workspace_layout(ws, nodes.data(), count);
++    return nodes;
++}
++
++/// The layout as text: S(...) side by side, T(...) stacked, leaves by session id.
++std::string shapeOf(Workspace const* ws)
++{
++    auto const nodes = layoutOf(ws);
++    auto index = size_t { 0 };
++    auto const walk = [&](auto const& self) -> std::string {
++        auto const& node = nodes.at(index++);
++        if (node.kind == WorkspaceNode_Leaf)
++            return std::to_string(node.sessionId);
++        auto const tag = node.kind == WorkspaceNode_SideBySide ? "S" : "T";
++        auto const first = self(self);
++        auto const second = self(self);
++        return std::format("{}({},{})", tag, first, second);
++    };
++    return nodes.empty() ? std::string {} : walk(walk);
++}
++} // namespace
++
++int main()
++{
++    std::printf("contour_macos_workspace_test rev%d built %s %s\n", WORKSPACE_TEST_REVISION, __DATE__, __TIME__);
++
++    auto* ws = workspace_create();
++    expect(workspace_pane_count(ws) == 1, "a new workspace has one pane");
++    expect(workspace_active_session(ws) == 1, "its session is 1 and active");
++    expect(shapeOf(ws) == "1", "its layout is that one leaf");
++
++    expect(workspace_split(ws, 0) == 0, "an unknown split kind splits nothing");
++    expect(workspace_pane_count(ws) == 1, "... and leaves one pane");
++
++    expect(workspace_split(ws, WorkspaceSplit_SideBySide) == 2, "side-by-side split creates session 2");
++    expect(workspace_active_session(ws) == 2, "the new pane is active");
++    expect(shapeOf(ws) == "S(1,2)", std::format("layout S(1,2), got {}", shapeOf(ws)));
++    expect(layoutOf(ws).front().ratio == 0.5, "a new split is even");
++
++    expect(workspace_split(ws, WorkspaceSplit_Stacked) == 3, "stacked split of pane 2 creates session 3");
++    expect(shapeOf(ws) == "S(1,T(2,3))", std::format("layout S(1,T(2,3)), got {}", shapeOf(ws)));
++    expect(workspace_pane_count(ws) == 3, "three panes");
++
++    expect(workspace_focus_direction(ws, WorkspaceDirection_Up) == 2, "up from 3 is 2");
++    expect(workspace_focus_direction(ws, WorkspaceDirection_Down) == 3, "down from 2 is 3");
++    expect(workspace_focus_direction(ws, WorkspaceDirection_Down) == 3, "nothing below 3: stays");
++    expect(workspace_focus_direction(ws, WorkspaceDirection_Left) == 1, "left from 3 is 1");
++    auto const right = workspace_focus_direction(ws, WorkspaceDirection_Right);
++    expect(right == 2 || right == 3, std::format("right from 1 is 2 or 3, got {}", right));
++    expect(workspace_focus_direction(ws, 7) == right, "an unknown direction keeps the active pane");
++
++    workspace_activate_session(ws, 3);
++    expect(workspace_active_session(ws) == 3, "activate 3");
++    workspace_activate_session(ws, 42);
++    expect(workspace_active_session(ws) == 3, "activating an unknown session changes nothing");
++    expect(workspace_cycle(ws, 1) == 1, "next after 3 wraps to 1");
++    expect(workspace_cycle(ws, -1) == 3, "previous before 1 wraps to 3");
++    expect(workspace_cycle(ws, -1) == 2, "previous before 3 is 2");
++
++    auto const root = layoutOf(ws).front();
++    workspace_set_ratio(ws, root.paneId, 0.3);
++    expect(layoutOf(ws).front().ratio == 0.3, "the root ratio is recorded");
++
++    expect(workspace_toggle_zoom(ws) == 1, "zoom the active pane");
++    expect(workspace_is_zoomed(ws) == 1, "zoomed");
++    expect(shapeOf(ws) == "2", std::format("zoomed layout is pane 2 alone, got {}", shapeOf(ws)));
++    expect(workspace_cycle(ws, 1) == 3, "cycling while zoomed moves on");
++    expect(shapeOf(ws) == "3", "... and the zoom follows it");
++    expect(workspace_toggle_zoom(ws) == 0, "unzoom");
++    expect(shapeOf(ws) == "S(1,T(2,3))", "the full layout is back");
++
++    expect(workspace_split(ws, WorkspaceSplit_SideBySide) == 4, "split 3 side by side: session 4");
++    expect(workspace_toggle_zoom(ws) == 1, "zoom pane 4");
++    expect(workspace_close_session(ws, 2) == 3, "closing pane 2 leaves three");
++    expect(workspace_is_zoomed(ws) == 0, "closing a pane drops the zoom");
++    expect(shapeOf(ws) == "S(1,S(3,4))", std::format("layout S(1,S(3,4)), got {}", shapeOf(ws)));
++    expect(layoutOf(ws).front().ratio == 0.3, "the untouched root keeps its ratio");
++
++    expect(workspace_close_session(ws, 99) == 3, "closing an unknown session changes nothing");
++
++    auto small = WorkspaceNode {};
++    expect(workspace_layout(ws, &small, 1) == 5, "layout reports the full count on a short buffer");
++    expect(workspace_layout(ws, nullptr, 0) == 5, "... and on none");
++
++    expect(workspace_close_session(ws, 4) == 2, "close 4");
++    expect(workspace_active_session(ws) == 3 || workspace_active_session(ws) == 1, "a survivor is active");
++    expect(workspace_close_session(ws, 1) == 1, "close 1");
++    expect(shapeOf(ws) == "3", "pane 3 alone");
++    expect(workspace_toggle_zoom(ws) == 0, "a single pane does not zoom");
++    expect(workspace_close_session(ws, 3) == 0, "closing the last pane leaves none");
++    expect(workspace_active_session(ws) == 0, "no active session");
++    expect(layoutOf(ws).empty(), "an empty layout");
++    expect(workspace_split(ws, WorkspaceSplit_Stacked) == 0, "nothing left to split");
++    workspace_destroy(ws);
++
++    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
++    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
++}
+-- 
+2.43.0
+

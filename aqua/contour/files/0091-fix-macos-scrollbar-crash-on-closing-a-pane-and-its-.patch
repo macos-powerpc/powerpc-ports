@@ -1,0 +1,160 @@
+From 72d49b55aaf16f7689767ca8e9f56f1be3b396f0 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Thu, 10 Dec 2026 00:00:28 +0000
+Subject: [PATCH 91/91] fix(macos): scrollbar crash on closing a pane, and its
+ place in the resize corner
+
+Two bugs with the scrollbar on, both there since split panes:
+
+- Closing a pane (Cmd-W) or a window (Shift-Cmd-W) crashed in
+  -[TerminalView dealloc], which sent setTarget: to the pane's NSScroller.
+  Only the pane's container owned the scroller, and closing a pane drops the
+  container before the view, so the scroller was already freed
+  (NSZombieEnabled: "-[NSScroller setTarget:]: message sent to deallocated
+  instance"). The view now retains its scroller and releases it in dealloc.
+- A pane that a layout rebuild moved into the window's bottom-right corner
+  (closing the pane beside or below it) had its scroller pushed 15 px out of
+  the top of the pane. 10.6 AppKit moves a scroller that overlaps the
+  window's resize box, and when the frame changes in one setFrame: it moves
+  it without shortening it. The view now lays its scroller out itself, when
+  it is resized and after every rebuild, stopping above the resize box when
+  the pane is in that corner, as a scroll view does; autoresizing no longer
+  touches it.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/contour_macos/TerminalView.h              |  6 ++-
+ src/contour_macos/TerminalView.mm             | 48 +++++++++++++------
+ src/contour_macos/TerminalWindowController.mm |  6 ++-
+ 3 files changed, 44 insertions(+), 16 deletions(-)
+
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 68e7840ba..0f6517d23 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -32,7 +32,7 @@
+     NSOpenGLContext* _glContext; // non-nil only under the OpenGL backend
+     int _renderMode;       // BridgeRenderMode, cached from the session
+     BOOL _glInitialized;   // GL program/atlas created (once the context is current)
+-    NSScroller* _scroller;  // non-nil only when the scrollbar is enabled (see initWithFrame:...)
++    NSScroller* _scroller;  // retained; non-nil only once attachScroller: added one
+     BOOL _scrollerTracking; // YES while the user is dragging the scroller's knob
+     id<TerminalViewDelegate> _delegate; // not retained
+     NSString* _paneTitle;
+@@ -79,4 +79,8 @@
+ // view) sized to the full pane. Safe to call at most once.
+ - (void)attachScroller:(NSView*)container;
+ 
++// Lays the scrollbar out along the container's right edge, above the window's resize box if the pane
++// is in that corner. Resizing the view does this; call it after moving the view, too.
++- (void)layoutScroller;
++
+ @end
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index e23286508..7ec14b749 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -213,6 +213,17 @@ void cbWorkingDirectoryChanged(void* userData, char const* utf8Cwd)
+     callOnMainThread(view, @selector(updateTitleFromWorkingDirectory), nil);
+ }
+ 
++// Whether the view's bottom-right corner is the window's, where 10.6 draws the resize box.
++BOOL isInResizeCorner(NSView* view)
++{
++    NSWindow* window = [view window];
++    if (!window || !([window styleMask] & NSResizableWindowMask) || ![window showsResizeIndicator])
++        return NO;
++    NSRect const inWindow = [view convertRect:[view bounds] toView:nil];
++    NSRect const content = [[window contentView] frame];
++    return NSMaxX(inWindow) >= NSMaxX(content) - 0.5 && NSMinY(inWindow) <= NSMinY(content) + 0.5;
++}
++
+ } // namespace
+ 
+ // Carries an SSH host-key verification prompt across the thread hop: the SSH connection thread fills
+@@ -467,15 +478,11 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     [_paneTitle release];
+     _paneTitle = nil;
+     TerminalSession* s = static_cast<TerminalSession*>(_session);
+-    if (_scroller)
+-    {
+-        // _scroller is owned by the container view's subviews array, not by us (see
+-        // attachScroller:) -- do not release it, only stop it from calling back into an object
+-        // that is about to go away.
+-        [_scroller setTarget:nil];
+-        [_scroller setAction:NULL];
+-        _scroller = nil;
+-    }
++    // The container may keep the scroller a while longer: stop it calling back into this view.
++    [_scroller setTarget:nil];
++    [_scroller setAction:NULL];
++    [_scroller release];
++    _scroller = nil;
+     if (_glContext)
+     {
+         // Release GL objects with the context current, while the session (and its GL target) is
+@@ -831,15 +838,27 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ {
+     if (_scroller)
+         return;
+-    CGFloat const width = [NSScroller scrollerWidth];
+-    NSRect const frame = NSMakeRect(container.bounds.size.width - width, 0, width, container.bounds.size.height);
+-    _scroller = [[NSScroller alloc] initWithFrame:frame];
++    _scroller = [[NSScroller alloc] initWithFrame:NSMakeRect(0, 0, [NSScroller scrollerWidth], NSHeight([container bounds]))];
+     [_scroller setEnabled:YES];
+     [_scroller setTarget:self];
+     [_scroller setAction:@selector(scrollerAction:)];
+-    [_scroller setAutoresizingMask:NSViewMinXMargin | NSViewHeightSizable];
++    [_scroller setAutoresizingMask:NSViewNotSizable];
+     [container addSubview:_scroller];
+-    [_scroller release]; // container's subviews array now owns it
++    [self layoutScroller];
++}
++
++// Laid out here, not by autoresizing: AppKit moves a scroller that overlaps the window's resize box,
++// and when the frame changes in one go (a pane moved into the corner) it moves it without shortening
++// it, out of the top of the pane. Stopping above the box, as a scroll view does, avoids that.
++- (void)layoutScroller
++{
++    NSView* container = [_scroller superview];
++    if (!container)
++        return;
++    NSRect const bounds = [container bounds];
++    CGFloat const width = [NSScroller scrollerWidth];
++    CGFloat const bottom = isInResizeCorner(container) ? width : 0;
++    [_scroller setFrame:NSMakeRect(NSMaxX(bounds) - width, bottom, width, MAX(NSHeight(bounds) - bottom, 0))];
+ }
+ 
+ // CPU present: render into the RGBA8 buffer and blit it as a CGImage.
+@@ -936,6 +955,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+             session, static_cast<int>(newSize.width), static_cast<int>(newSize.height));
+         [self setNeedsDisplay:YES];
+     }
++    [self layoutScroller];
+ }
+ 
+ // --- input ---
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+index 8526a0e69..ab735a1e7 100644
+--- a/src/contour_macos/TerminalWindowController.mm
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -314,11 +314,15 @@ NSNumber* keyFor(uint64_t session)
+     }
+     _rebuilding = NO;
+ 
+-    // A GL surface follows its view only when told: a pane moved to a new parent may keep its size.
++    // A GL surface follows its view only when told, and a scrollbar may have moved into or out of the
++    // window's resize corner: a pane moved to a new parent may keep its size.
+     NSArray* views = [_views allValues];
+     for (NSUInteger i = 0; i < [views count]; ++i)
+         if ([[views objectAtIndex:i] window] == _window)
++        {
+             [[views objectAtIndex:i] updateSurface];
++            [[views objectAtIndex:i] layoutScroller];
++        }
+ }
+ 
+ - (void)focusActivePane
+-- 
+2.43.0
+
