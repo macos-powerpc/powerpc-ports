@@ -1,0 +1,1148 @@
+From 4dbc23509f1661825496d9c2fb22c2b2fa7e5071 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Sat, 12 Dec 2026 22:37:06 +0000
+Subject: [PATCH 4/4] Add cocoa-gl flavor for macOS
+
+Add a native macOS flavor, glmark2-cocoa, that renders into a Cocoa
+window through NSOpenGLContext and loads GL entry points from the
+OpenGL framework.
+
+NativeStateCocoa and GLStateCGL are C++ and talk to AppKit through
+a small C interface (cocoa-bridge.h) implemented in plain Objective-C
+(cocoa-bridge.m). This keeps glad's gl.h and Apple's OpenGL headers in
+separate translation units (glad refuses to be included after gl.h,
+which AppKit pulls in) and avoids Objective-C++. The Objective-C code
+uses manual reference counting and no blocks, so it builds with GCC and
+the 10.5/10.6 SDKs as well as with current clang and SDKs.
+
+Notes:
+- The process is made a foreground application with
+  TransformProcessType(), which works from 10.3 onwards, so no app
+  bundle is needed.
+- The context is attached to the view once the window is on screen;
+  off-screen runs never show the window.
+- Like GLX, reset() destroys the context so every benchmark starts with
+  a fresh one. The swap interval follows --swap-mode.
+- If the accelerated renderer does not provide OpenGL 2.0 (Radeon 9200
+  and other GPUs older than R300 or GeForce FX) or no accelerated pixel
+  format exists, fall back to the Apple software renderer and say so.
+- Escape or q quits, as does closing the window.
+- --fullscreen uses a borderless window above the menu bar.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ INSTALL                    |  10 +-
+ meson.build                |   9 +-
+ meson_options.txt          |   1 +
+ src/cocoa-bridge.h         |  58 ++++++
+ src/cocoa-bridge.m         | 398 +++++++++++++++++++++++++++++++++++++
+ src/gl-state-cgl.cpp       | 252 +++++++++++++++++++++++
+ src/gl-state-cgl.h         |  61 ++++++
+ src/main.cpp               |   8 +
+ src/meson.build            |  31 +++
+ src/native-state-cocoa.cpp |  96 +++++++++
+ src/native-state-cocoa.h   |  44 ++++
+ 11 files changed, 966 insertions(+), 2 deletions(-)
+ create mode 100644 src/cocoa-bridge.h
+ create mode 100644 src/cocoa-bridge.m
+ create mode 100644 src/gl-state-cgl.cpp
+ create mode 100644 src/gl-state-cgl.h
+ create mode 100644 src/native-state-cocoa.cpp
+ create mode 100644 src/native-state-cocoa.h
+
+diff --git a/INSTALL b/INSTALL
+index 49c32ae..43632dd 100644
+--- a/INSTALL
++++ b/INSTALL
+@@ -18,7 +18,15 @@ $ [DESTDIR=<destdir>] ninja -C build install
+ macOS
+ -----
+ 
+-The x11-* and wayland-* flavors can be built on macOS against Mesa.
++The cocoa-gl flavor uses a native Cocoa window and the system OpenGL framework,
++and needs an Objective-C compiler:
++
++$ meson setup build -Dflavors=cocoa-gl
++
++If the accelerated renderer does not provide OpenGL 2.0, glmark2-cocoa falls
++back to the Apple software renderer.
++
++The x11-* and wayland-* flavors can also be built on macOS against Mesa.
+ Libraries are looked up by their .dylib names, first in DYLD_LIBRARY_PATH, then
+ through the default dyld search, and then in the install prefix and the
+ pkg-config libdirs of egl, glesv2 and gl.
+diff --git a/meson.build b/meson.build
+index 20617ad..4e8a08c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -41,8 +41,10 @@ need_glx = flavors.contains('x11-gl')
+ need_win32 = flavors_str.contains('win32-')
+ need_wgl = 'win32-gl' in flavors
+ need_dispmanx = flavors_str.contains('dispmanx-')
++need_cocoa = flavors_str.contains('cocoa-')
++need_cgl = 'cocoa-gl' in flavors
+ 
+-if need_win32 and (need_x11 or need_gbm or need_drm or need_wayland or need_dispmanx)
++if need_win32 and (need_x11 or need_gbm or need_drm or need_wayland or need_dispmanx or need_cocoa)
+     error('Simultaneous Windows and non-Windows builds are not supported')
+ endif
+ 
+@@ -77,6 +79,11 @@ if need_dispmanx
+     bcm_host_dep = dependency('bcm_host')
+ endif
+ 
++if need_cocoa
++    add_languages('objc')
++    cocoa_dep = dependency('appleframeworks', modules : ['Cocoa', 'OpenGL'])
++endif
++
+ if host_machine.system() == 'darwin'
+     library_dirs = [join_paths(get_option('prefix'), get_option('libdir'))]
+     if need_egl or need_glx
+diff --git a/meson_options.txt b/meson_options.txt
+index 4f9b258..d971049 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1,5 +1,6 @@
+ option('flavors', type : 'array',
+        choices : [
++           'cocoa-gl',
+            'dispmanx-glesv2',
+            'drm-gl',
+            'drm-glesv2',
+diff --git a/src/cocoa-bridge.h b/src/cocoa-bridge.h
+new file mode 100644
+index 0000000..8300771
+--- /dev/null
++++ b/src/cocoa-bridge.h
+@@ -0,0 +1,58 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#ifndef GLMARK2_COCOA_BRIDGE_H_
++#define GLMARK2_COCOA_BRIDGE_H_
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct glmark2_cocoa_gl_attribs
++{
++    int color;
++    int alpha;
++    int depth;
++    int stencil;
++    int samples;
++};
++
++int glmark2_cocoa_init(const char *title);
++void glmark2_cocoa_terminate(void);
++void *glmark2_cocoa_create_window(int *width, int *height, int fullscreen);
++void glmark2_cocoa_set_visible(int visible);
++int glmark2_cocoa_process_events(void);
++
++void *glmark2_cocoa_gl_create_pixel_format(const struct glmark2_cocoa_gl_attribs *attribs,
++                                           int software);
++void glmark2_cocoa_gl_query_pixel_format(void *pixel_format,
++                                         struct glmark2_cocoa_gl_attribs *attribs);
++void glmark2_cocoa_gl_destroy_pixel_format(void *pixel_format);
++void *glmark2_cocoa_gl_create_context(void *pixel_format);
++void glmark2_cocoa_gl_destroy_context(void *context);
++void glmark2_cocoa_gl_make_current(void *context);
++void *glmark2_cocoa_gl_current_context(void);
++void glmark2_cocoa_gl_attach_view(void *context, void *view);
++int glmark2_cocoa_gl_set_swap_interval(void *context, int interval);
++void glmark2_cocoa_gl_swap(void *context);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* GLMARK2_COCOA_BRIDGE_H_ */
+diff --git a/src/cocoa-bridge.m b/src/cocoa-bridge.m
+new file mode 100644
+index 0000000..ad62a18
+--- /dev/null
++++ b/src/cocoa-bridge.m
+@@ -0,0 +1,398 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#define GL_SILENCE_DEPRECATION 1
++
++#import <Cocoa/Cocoa.h>
++#include <OpenGL/OpenGL.h>
++#include <OpenGL/CGLRenderers.h>
++
++#include "cocoa-bridge.h"
++
++#if MAC_OS_X_VERSION_MAX_ALLOWED < 101200
++#define NSWindowStyleMaskBorderless NSBorderlessWindowMask
++#define NSWindowStyleMaskTitled NSTitledWindowMask
++#define NSWindowStyleMaskClosable NSClosableWindowMask
++#define NSWindowStyleMaskMiniaturizable NSMiniaturizableWindowMask
++#endif
++
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
++#define GLMARK2_WINDOW_DELEGATE <NSWindowDelegate>
++#else
++#define GLMARK2_WINDOW_DELEGATE
++#endif
++
++static int quit_requested = 0;
++
++@interface GLMark2View : NSView
++{
++@public
++    NSOpenGLContext *glContext;
++}
++@end
++
++@implementation GLMark2View
++
++- (BOOL)isOpaque
++{
++    return YES;
++}
++
++- (BOOL)acceptsFirstResponder
++{
++    return YES;
++}
++
++- (void)keyDown:(NSEvent *)event
++{
++    if ([event keyCode] == 53 ||
++        [[event charactersIgnoringModifiers] isEqualToString:@"q"])
++        quit_requested = 1;
++}
++
++- (void)setFrameSize:(NSSize)size
++{
++    [super setFrameSize:size];
++    if (glContext != nil && [glContext view] == self)
++        [glContext update];
++}
++
++@end
++
++@interface GLMark2Window : NSWindow
++@end
++
++@implementation GLMark2Window
++
++- (BOOL)canBecomeKeyWindow
++{
++    return YES;
++}
++
++- (BOOL)canBecomeMainWindow
++{
++    return YES;
++}
++
++@end
++
++@interface GLMark2WindowDelegate : NSObject GLMARK2_WINDOW_DELEGATE
++@end
++
++@implementation GLMark2WindowDelegate
++
++- (BOOL)windowShouldClose:(id)sender
++{
++    (void)sender;
++    quit_requested = 1;
++    return NO;
++}
++
++@end
++
++static NSAutoreleasePool *g_pool = nil;
++static NSString *g_title = nil;
++static GLMark2WindowDelegate *g_delegate = nil;
++static GLMark2Window *g_window = nil;
++static GLMark2View *g_view = nil;
++static int g_fullscreen = 0;
++
++static void
++destroy_window(void)
++{
++    if (g_window == nil)
++        return;
++
++    [g_window setDelegate:nil];
++    [g_window orderOut:nil];
++    [g_window setContentView:nil];
++    [g_window release];
++    g_window = nil;
++
++    if (g_view->glContext != nil)
++        [g_view->glContext clearDrawable];
++    [g_view release];
++    g_view = nil;
++}
++
++int
++glmark2_cocoa_init(const char *title)
++{
++    ProcessSerialNumber psn = { 0, kCurrentProcess };
++
++    if (g_pool != nil)
++        return 1;
++
++    g_pool = [[NSAutoreleasePool alloc] init];
++
++    [NSApplication sharedApplication];
++    if ([NSScreen mainScreen] == nil) {
++        [g_pool release];
++        g_pool = nil;
++        return 0;
++    }
++
++    TransformProcessType(&psn, kProcessTransformToForegroundApplication);
++    [NSApp finishLaunching];
++
++    g_title = [[NSString alloc] initWithUTF8String:title];
++    g_delegate = [[GLMark2WindowDelegate alloc] init];
++
++    return 1;
++}
++
++void
++glmark2_cocoa_terminate(void)
++{
++    destroy_window();
++
++    [g_delegate release];
++    g_delegate = nil;
++    [g_title release];
++    g_title = nil;
++    [g_pool release];
++    g_pool = nil;
++}
++
++void *
++glmark2_cocoa_create_window(int *width, int *height, int fullscreen)
++{
++    NSScreen *screen = [NSScreen mainScreen];
++    NSRect rect;
++
++    if (screen == nil)
++        return NULL;
++
++    if (g_window != nil && g_fullscreen != fullscreen)
++        destroy_window();
++
++    if (fullscreen) {
++        rect = [screen frame];
++        *width = (int)rect.size.width;
++        *height = (int)rect.size.height;
++    }
++    else {
++        rect = NSMakeRect(0, 0, *width, *height);
++    }
++
++    if (g_window != nil) {
++        if (!fullscreen)
++            [g_window setContentSize:rect.size];
++        return g_view;
++    }
++
++    g_window = [[GLMark2Window alloc]
++        initWithContentRect:rect
++                  styleMask:(fullscreen ? NSWindowStyleMaskBorderless :
++                             NSWindowStyleMaskTitled |
++                             NSWindowStyleMaskClosable |
++                             NSWindowStyleMaskMiniaturizable)
++                    backing:NSBackingStoreBuffered
++                      defer:NO];
++    if (g_window == nil)
++        return NULL;
++
++    g_view = [[GLMark2View alloc]
++        initWithFrame:NSMakeRect(0, 0, rect.size.width, rect.size.height)];
++
++    [g_window setReleasedWhenClosed:NO];
++    [g_window setTitle:g_title];
++    [g_window setDelegate:g_delegate];
++    [g_window setContentView:g_view];
++    [g_window makeFirstResponder:g_view];
++
++    if (fullscreen) {
++        [g_window setLevel:NSMainMenuWindowLevel + 1];
++        [g_window setHidesOnDeactivate:YES];
++    }
++    else {
++        [g_window center];
++    }
++
++    g_fullscreen = fullscreen;
++
++    return g_view;
++}
++
++void
++glmark2_cocoa_set_visible(int visible)
++{
++    if (g_window == nil)
++        return;
++
++    if (!visible) {
++        [g_window orderOut:nil];
++        return;
++    }
++
++    [NSApp activateIgnoringOtherApps:YES];
++    [g_window makeKeyAndOrderFront:nil];
++
++    if (g_view->glContext != nil) {
++        [g_view->glContext setView:g_view];
++        [g_view->glContext update];
++    }
++}
++
++int
++glmark2_cocoa_process_events(void)
++{
++    NSEvent *event;
++
++    while ((event = [NSApp nextEventMatchingMask:NSUIntegerMax
++                                       untilDate:[NSDate distantPast]
++                                          inMode:NSDefaultRunLoopMode
++                                         dequeue:YES]) != nil) {
++        [NSApp sendEvent:event];
++    }
++
++    [g_pool release];
++    g_pool = [[NSAutoreleasePool alloc] init];
++
++    return quit_requested;
++}
++
++void *
++glmark2_cocoa_gl_create_pixel_format(const struct glmark2_cocoa_gl_attribs *attribs,
++                                     int software)
++{
++    NSOpenGLPixelFormatAttribute pfa[24];
++    int n = 0;
++
++    pfa[n++] = NSOpenGLPFADoubleBuffer;
++    pfa[n++] = NSOpenGLPFAColorSize;
++    pfa[n++] = (NSOpenGLPixelFormatAttribute)attribs->color;
++    if (attribs->alpha > 0) {
++        pfa[n++] = NSOpenGLPFAAlphaSize;
++        pfa[n++] = (NSOpenGLPixelFormatAttribute)attribs->alpha;
++    }
++    if (attribs->depth > 0) {
++        pfa[n++] = NSOpenGLPFADepthSize;
++        pfa[n++] = (NSOpenGLPixelFormatAttribute)attribs->depth;
++    }
++    if (attribs->stencil > 0) {
++        pfa[n++] = NSOpenGLPFAStencilSize;
++        pfa[n++] = (NSOpenGLPixelFormatAttribute)attribs->stencil;
++    }
++    if (attribs->samples > 0) {
++        pfa[n++] = NSOpenGLPFAMultisample;
++        pfa[n++] = NSOpenGLPFASampleBuffers;
++        pfa[n++] = 1;
++        pfa[n++] = NSOpenGLPFASamples;
++        pfa[n++] = (NSOpenGLPixelFormatAttribute)attribs->samples;
++    }
++    if (software) {
++        pfa[n++] = NSOpenGLPFARendererID;
++        pfa[n++] = kCGLRendererGenericFloatID;
++    }
++    else {
++        pfa[n++] = NSOpenGLPFAAccelerated;
++    }
++    pfa[n] = 0;
++
++    return [[NSOpenGLPixelFormat alloc] initWithAttributes:pfa];
++}
++
++void
++glmark2_cocoa_gl_query_pixel_format(void *pixel_format,
++                                    struct glmark2_cocoa_gl_attribs *attribs)
++{
++    NSOpenGLPixelFormat *pf = pixel_format;
++    GLint v;
++
++    [pf getValues:&v forAttribute:NSOpenGLPFAColorSize forVirtualScreen:0];
++    attribs->color = v;
++    [pf getValues:&v forAttribute:NSOpenGLPFAAlphaSize forVirtualScreen:0];
++    attribs->alpha = v;
++    [pf getValues:&v forAttribute:NSOpenGLPFADepthSize forVirtualScreen:0];
++    attribs->depth = v;
++    [pf getValues:&v forAttribute:NSOpenGLPFAStencilSize forVirtualScreen:0];
++    attribs->stencil = v;
++    [pf getValues:&v forAttribute:NSOpenGLPFASamples forVirtualScreen:0];
++    attribs->samples = v;
++}
++
++void
++glmark2_cocoa_gl_destroy_pixel_format(void *pixel_format)
++{
++    [(NSOpenGLPixelFormat *)pixel_format release];
++}
++
++void *
++glmark2_cocoa_gl_create_context(void *pixel_format)
++{
++    return [[NSOpenGLContext alloc] initWithFormat:pixel_format
++                                      shareContext:nil];
++}
++
++void
++glmark2_cocoa_gl_destroy_context(void *context)
++{
++    NSOpenGLContext *ctx = context;
++
++    if (g_view != nil && g_view->glContext == ctx)
++        g_view->glContext = nil;
++    if ([NSOpenGLContext currentContext] == ctx)
++        [NSOpenGLContext clearCurrentContext];
++    [ctx clearDrawable];
++    [ctx release];
++}
++
++void
++glmark2_cocoa_gl_make_current(void *context)
++{
++    [(NSOpenGLContext *)context makeCurrentContext];
++}
++
++void *
++glmark2_cocoa_gl_current_context(void)
++{
++    return [NSOpenGLContext currentContext];
++}
++
++void
++glmark2_cocoa_gl_attach_view(void *context, void *view)
++{
++    NSOpenGLContext *ctx = context;
++    GLMark2View *v = view;
++
++    v->glContext = ctx;
++    if ([[v window] isVisible]) {
++        [ctx setView:v];
++        [ctx update];
++    }
++}
++
++int
++glmark2_cocoa_gl_set_swap_interval(void *context, int interval)
++{
++    NSOpenGLContext *ctx = context;
++    GLint v = interval;
++
++    [ctx setValues:&v forParameter:NSOpenGLCPSwapInterval];
++    v = -1;
++    [ctx getValues:&v forParameter:NSOpenGLCPSwapInterval];
++
++    return v;
++}
++
++void
++glmark2_cocoa_gl_swap(void *context)
++{
++    [(NSOpenGLContext *)context flushBuffer];
++}
+diff --git a/src/gl-state-cgl.cpp b/src/gl-state-cgl.cpp
+new file mode 100644
+index 0000000..6be2a56
+--- /dev/null
++++ b/src/gl-state-cgl.cpp
+@@ -0,0 +1,252 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#include "gl-state-cgl.h"
++#include "cocoa-bridge.h"
++#include "gl-headers.h"
++#include "log.h"
++#include "options.h"
++
++GLStateCGL::~GLStateCGL()
++{
++    reset();
++    destroy_pixel_format();
++}
++
++bool
++GLStateCGL::init_display(void* /*native_display*/, GLVisualConfig& config_pref)
++{
++    if (!gl_lib_.open("/System/Library/Frameworks/OpenGL.framework/OpenGL")) {
++        Log::error("Failed to load the OpenGL framework\n");
++        return false;
++    }
++
++    requested_visual_config_ = config_pref;
++
++    return ensure_pixel_format();
++}
++
++bool
++GLStateCGL::init_surface(void* native_window)
++{
++    view_ = native_window;
++
++    if (context_ && view_)
++        glmark2_cocoa_gl_attach_view(context_, view_);
++
++    return view_ != nullptr;
++}
++
++bool
++GLStateCGL::init_gl_extensions()
++{
++    GLExtensions::MapBuffer = glMapBuffer;
++    GLExtensions::UnmapBuffer = glUnmapBuffer;
++
++    GLExtensions::GenFramebuffers = glGenFramebuffersEXT;
++    GLExtensions::DeleteFramebuffers = glDeleteFramebuffersEXT;
++    GLExtensions::BindFramebuffer = glBindFramebufferEXT;
++    GLExtensions::FramebufferTexture2D = glFramebufferTexture2DEXT;
++    GLExtensions::FramebufferRenderbuffer = glFramebufferRenderbufferEXT;
++    GLExtensions::CheckFramebufferStatus = glCheckFramebufferStatusEXT;
++
++    GLExtensions::GenRenderbuffers = glGenRenderbuffersEXT;
++    GLExtensions::DeleteRenderbuffers = glDeleteRenderbuffersEXT;
++    GLExtensions::BindRenderbuffer = glBindRenderbufferEXT;
++    GLExtensions::RenderbufferStorage = glRenderbufferStorageEXT;
++
++    GLExtensions::GenerateMipmap = glGenerateMipmapEXT;
++
++    return true;
++}
++
++bool
++GLStateCGL::valid()
++{
++    if (!ensure_context())
++        return false;
++
++    if (glmark2_cocoa_gl_current_context() == context_)
++        return true;
++
++    glmark2_cocoa_gl_make_current(context_);
++    if (view_)
++        glmark2_cocoa_gl_attach_view(context_, view_);
++
++    int version = gladLoadGLUserPtr(load_proc, this);
++    if (version == 0) {
++        Log::error("Failed to load GL entry points\n");
++        return false;
++    }
++
++    if (GLAD_VERSION_MAJOR(version) < 2 && !software_) {
++        Log::info("** %s supports only OpenGL %d.%d, "
++                  "falling back to the Apple software renderer\n",
++                  reinterpret_cast<const char *>(glGetString(GL_RENDERER)),
++                  GLAD_VERSION_MAJOR(version), GLAD_VERSION_MINOR(version));
++        reset();
++        destroy_pixel_format();
++        software_ = true;
++        return valid();
++    }
++
++    if (!init_gl_extensions())
++        return false;
++
++    int desired_swap(Options::swap_mode == Options::SwapModeFIFO ? 1 : 0);
++    if (glmark2_cocoa_gl_set_swap_interval(context_, desired_swap) != desired_swap)
++        Log::info("** Failed to set swap interval. Results may be bounded above by refresh rate.\n");
++
++    return true;
++}
++
++bool
++GLStateCGL::reset()
++{
++    if (context_) {
++        glmark2_cocoa_gl_destroy_context(context_);
++        context_ = nullptr;
++    }
++
++    return true;
++}
++
++void
++GLStateCGL::swap()
++{
++    glmark2_cocoa_gl_swap(context_);
++}
++
++bool
++GLStateCGL::gotNativeConfig(intptr_t& vid, std::vector<uint64_t>& /*mods*/)
++{
++    if (!ensure_pixel_format())
++        return false;
++
++    vid = 0;
++    return true;
++}
++
++void
++GLStateCGL::getVisualConfig(GLVisualConfig& vc)
++{
++    if (!ensure_pixel_format())
++        return;
++
++    glmark2_cocoa_gl_attribs attribs;
++    glmark2_cocoa_gl_query_pixel_format(pixel_format_, &attribs);
++
++    if (attribs.color == 16) {
++        vc.red = 5;
++        vc.green = 6;
++        vc.blue = 5;
++    }
++    else if (attribs.color >= 24) {
++        vc.red = vc.green = vc.blue = 8;
++    }
++    else {
++        vc.red = vc.green = vc.blue = attribs.color / 3;
++    }
++    vc.alpha = attribs.alpha;
++    vc.buffer = vc.red + vc.green + vc.blue + vc.alpha;
++    vc.depth = attribs.depth;
++    vc.stencil = attribs.stencil;
++    vc.samples = attribs.samples;
++}
++
++bool
++GLStateCGL::supports_sync()
++{
++    return false;
++}
++
++std::unique_ptr<GLStateSync>
++GLStateCGL::sync()
++{
++    return nullptr;
++}
++
++GLStateCGL::api_proc
++GLStateCGL::load_proc(void *userptr, const char *name)
++{
++    GLStateCGL* state = reinterpret_cast<GLStateCGL*>(userptr);
++    return reinterpret_cast<GLStateCGL::api_proc>(state->gl_lib_.load(name));
++}
++
++bool
++GLStateCGL::ensure_pixel_format()
++{
++    if (pixel_format_)
++        return true;
++
++    auto size = [](int requested, int preferred) {
++        return requested > 1 ? requested : (requested == 1 ? preferred : 0);
++    };
++
++    const GLVisualConfig& req = requested_visual_config_;
++    int rgb = req.red + req.green + req.blue;
++
++    glmark2_cocoa_gl_attribs attribs;
++    attribs.color = rgb > 3 ? rgb : 24;
++    attribs.alpha = size(req.alpha, 8);
++    attribs.depth = size(req.depth, 24);
++    attribs.stencil = size(req.stencil, 8);
++    attribs.samples = req.samples > 0 ? req.samples : 0;
++
++    pixel_format_ = glmark2_cocoa_gl_create_pixel_format(&attribs, software_);
++    if (!pixel_format_ && !software_) {
++        Log::info("** No accelerated pixel format found, "
++                  "falling back to the Apple software renderer\n");
++        software_ = true;
++        pixel_format_ = glmark2_cocoa_gl_create_pixel_format(&attribs, software_);
++    }
++
++    if (!pixel_format_) {
++        Log::error("Failed to find a suitable pixel format\n");
++        return false;
++    }
++
++    return true;
++}
++
++bool
++GLStateCGL::ensure_context()
++{
++    if (context_)
++        return true;
++
++    if (!ensure_pixel_format())
++        return false;
++
++    context_ = glmark2_cocoa_gl_create_context(pixel_format_);
++    if (!context_) {
++        Log::error("Failed to create an OpenGL context\n");
++        return false;
++    }
++
++    return true;
++}
++
++void
++GLStateCGL::destroy_pixel_format()
++{
++    if (pixel_format_) {
++        glmark2_cocoa_gl_destroy_pixel_format(pixel_format_);
++        pixel_format_ = nullptr;
++    }
++}
+diff --git a/src/gl-state-cgl.h b/src/gl-state-cgl.h
+new file mode 100644
+index 0000000..4dde641
+--- /dev/null
++++ b/src/gl-state-cgl.h
+@@ -0,0 +1,61 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#ifndef GLMARK2_GL_STATE_CGL_H_
++#define GLMARK2_GL_STATE_CGL_H_
++
++#include "gl-state.h"
++#include "gl-visual-config.h"
++#include "shared-library.h"
++
++class GLStateCGL : public GLState
++{
++public:
++    GLStateCGL()
++        : pixel_format_(nullptr), context_(nullptr), view_(nullptr),
++          software_(false) {}
++    ~GLStateCGL();
++
++    bool init_display(void* native_display, GLVisualConfig& config_pref);
++    bool init_surface(void* native_window);
++    bool init_gl_extensions();
++    bool valid();
++    bool reset();
++    void swap();
++    bool gotNativeConfig(intptr_t& vid, std::vector<uint64_t>& mods);
++    void getVisualConfig(GLVisualConfig& vc);
++    bool supports_sync();
++    std::unique_ptr<GLStateSync> sync();
++
++private:
++    using api_proc = void (*)();
++    static api_proc load_proc(void *userptr, const char *name);
++
++    bool ensure_pixel_format();
++    bool ensure_context();
++    void destroy_pixel_format();
++
++    SharedLibrary gl_lib_;
++    GLVisualConfig requested_visual_config_;
++    void* pixel_format_;
++    void* context_;
++    void* view_;
++    bool software_;
++};
++
++#endif /* GLMARK2_GL_STATE_CGL_H_ */
+diff --git a/src/main.cpp b/src/main.cpp
+index 3d6fff8..b376063 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -47,6 +47,8 @@
+ #include "native-state-dispmanx.h"
+ #elif GLMARK2_USE_WIN32
+ #include "native-state-win32.h"
++#elif GLMARK2_USE_COCOA
++#include "native-state-cocoa.h"
+ #elif GLMARK2_USE_NULL
+ #include "native-state-null.h"
+ #endif
+@@ -57,6 +59,8 @@
+ #include "gl-state-glx.h"
+ #elif GLMARK2_USE_WGL
+ #include "gl-state-wgl.h"
++#elif GLMARK2_USE_CGL
++#include "gl-state-cgl.h"
+ #endif
+ 
+ using std::vector;
+@@ -172,6 +176,8 @@ main(int argc, char *argv[])
+     NativeStateDispmanx native_state;
+ #elif GLMARK2_USE_WIN32
+     NativeStateWin32 native_state;
++#elif GLMARK2_USE_COCOA
++    NativeStateCocoa native_state;
+ #elif GLMARK2_USE_NULL
+     NativeStateNull native_state;
+ #endif
+@@ -221,6 +227,8 @@ main(int argc, char *argv[])
+     GLStateGLX gl_state;
+ #elif GLMARK2_USE_WGL
+     GLStateWGL gl_state;
++#elif GLMARK2_USE_CGL
++    GLStateCGL gl_state;
+ #elif GLMARK2_USE_FBO
+     GLStateFBO gl_state;
+ #endif
+diff --git a/src/meson.build b/src/meson.build
+index 4196de0..9d257fe 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -84,6 +84,22 @@ if cpp.get_id() == 'msvc'
+         )
+ endif    
+ 
++if need_cocoa
++    native_cocoa_lib = static_library(
++        'native-cocoa',
++        ['native-state-cocoa.cpp', 'cocoa-bridge.m'],
++        dependencies: [cocoa_dep, libmatrix_headers_dep],
++        )
++
++    native_cocoa_dep = declare_dependency(
++        link_with: native_cocoa_lib,
++        dependencies: cocoa_dep,
++        compile_args: ['-DGLMARK2_USE_COCOA'],
++        )
++else
++    native_cocoa_dep = declare_dependency()
++endif
++
+ if need_dispmanx
+     native_dispmanx_lib = static_library(
+         'native-dispmanx',
+@@ -324,8 +340,23 @@ else
+     wsi_wgl_dep = declare_dependency()
+ endif
+ 
++if need_cgl
++    wsi_cgl_dep = declare_dependency(
++        sources: ['gl-state-cgl.cpp'],
++        include_directories: [
++            include_directories('glad/include'),
++            include_directories('libmatrix'),
++            ],
++        compile_args: ['-DGLMARK2_USE_CGL'],
++        dependencies: cocoa_dep,
++        )
++else
++    wsi_cgl_dep = declare_dependency()
++endif
++
+ # Flavor info : [ binary, native, gl, wsi ]
+ flavor_info = {
++  'cocoa-gl' : ['glmark2-cocoa', native_cocoa_dep, gl_gl_dep, wsi_cgl_dep],
+   'dispmanx-glesv2' : ['glmark2-es2-dispmanx', native_dispmanx_dep, gl_glesv2_dep, wsi_egl_dep],
+   'drm-gl' : ['glmark2-drm', native_drm_dep, gl_gl_dep, wsi_egl_dep],
+   'drm-glesv2' : ['glmark2-es2-drm', native_drm_dep, gl_glesv2_dep, wsi_egl_dep],
+diff --git a/src/native-state-cocoa.cpp b/src/native-state-cocoa.cpp
+new file mode 100644
+index 0000000..ac66593
+--- /dev/null
++++ b/src/native-state-cocoa.cpp
+@@ -0,0 +1,96 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#include "native-state-cocoa.h"
++#include "cocoa-bridge.h"
++#include "log.h"
++
++NativeStateCocoa::~NativeStateCocoa()
++{
++    glmark2_cocoa_terminate();
++}
++
++bool
++NativeStateCocoa::init_display()
++{
++    if (!glmark2_cocoa_init("glmark2 " GLMARK_VERSION)) {
++        Log::error("Cocoa: no WindowServer connection or no display\n");
++        return false;
++    }
++
++    return true;
++}
++
++void*
++NativeStateCocoa::display()
++{
++    return nullptr;
++}
++
++bool
++NativeStateCocoa::create_window(WindowProperties const& properties)
++{
++    int width = properties.width;
++    int height = properties.height;
++
++    if (!properties.fullscreen && (width <= 0 || height <= 0)) {
++        Log::error("Cocoa: invalid window size %dx%d\n", width, height);
++        return false;
++    }
++
++    view_ = glmark2_cocoa_create_window(&width, &height, properties.fullscreen);
++    if (!view_) {
++        Log::error("Cocoa: failed to create window\n");
++        return false;
++    }
++
++    properties_ = properties;
++    properties_.width = width;
++    properties_.height = height;
++
++    return true;
++}
++
++void*
++NativeStateCocoa::window(WindowProperties& properties)
++{
++    properties = properties_;
++    return view_;
++}
++
++void
++NativeStateCocoa::visible(bool v)
++{
++    glmark2_cocoa_set_visible(v);
++}
++
++bool
++NativeStateCocoa::should_quit()
++{
++    if (glmark2_cocoa_process_events())
++        should_quit_ = true;
++
++    return should_quit_;
++}
++
++void
++NativeStateCocoa::flip()
++{
++    if (glmark2_cocoa_process_events())
++        should_quit_ = true;
++}
+diff --git a/src/native-state-cocoa.h b/src/native-state-cocoa.h
+new file mode 100644
+index 0000000..39ce619
+--- /dev/null
++++ b/src/native-state-cocoa.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright © 2026 Sergey Fedorov
++ *
++ * This file is part of the glmark2 OpenGL (ES) 2.0 benchmark.
++ *
++ * glmark2 is free software: you can redistribute it and/or modify it under the
++ * terms of the GNU General Public License as published by the Free Software
++ * Foundation, either version 3 of the License, or (at your option) any later
++ * version.
++ *
++ * glmark2 is distributed in the hope that it will be useful, but WITHOUT ANY
++ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++ * FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
++ * details.
++ *
++ * You should have received a copy of the GNU General Public License along with
++ * glmark2.  If not, see <http://www.gnu.org/licenses/>.
++ */
++#ifndef GLMARK2_NATIVE_STATE_COCOA_H_
++#define GLMARK2_NATIVE_STATE_COCOA_H_
++
++#include "native-state.h"
++
++class NativeStateCocoa : public NativeState
++{
++public:
++    NativeStateCocoa() : view_(nullptr), should_quit_(false) {}
++    ~NativeStateCocoa();
++
++    bool init_display();
++    void* display();
++    bool create_window(WindowProperties const& properties);
++    void* window(WindowProperties& properties);
++    void visible(bool v);
++    bool should_quit();
++    void flip();
++
++private:
++    void* view_;
++    WindowProperties properties_;
++    bool should_quit_;
++};
++
++#endif /* GLMARK2_NATIVE_STATE_COCOA_H_ */

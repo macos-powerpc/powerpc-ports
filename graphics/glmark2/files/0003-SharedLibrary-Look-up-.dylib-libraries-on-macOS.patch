@@ -1,0 +1,181 @@
+From 3be70d7c2a3d21f1bf1540d9c7ff7f1eb0636254 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Sat, 12 Dec 2026 22:36:56 +0000
+Subject: [PATCH 3/4] SharedLibrary: Look up .dylib libraries on macOS
+
+The GLX and EGL states open libGL.so, libEGL.so and libGLESv2.so (and
+their .so.N variants), which do not exist on macOS. On Apple platforms
+map libfoo.so to libfoo.dylib and libfoo.so.N to libfoo.N.dylib, so that
+the x11 and wayland flavors can run against Mesa.
+
+dyld does not search the usual install locations (e.g. /opt/local/lib)
+for bare library names, so meson now passes the install libdir and the
+pkg-config libdirs of egl, glesv2 and gl as GLMARK2_LIBRARY_PATH.
+
+The alternatives are tried in this order:
+  1. every directory of DYLD_LIBRARY_PATH, for each name in turn;
+  2. each name through the default dyld search;
+  3. every directory of GLMARK2_LIBRARY_PATH, for each name in turn.
+
+Step 1 is explicit because dyld would otherwise resolve the first name
+through LC_RPATH before the next name is looked up in DYLD_LIBRARY_PATH.
+For example, a wrapper that puts a libEGL.dylib and libGL.1.dylib first
+in DYLD_LIBRARY_PATH would get its libEGL but Mesa's libGL.dylib, found
+through an rpath of /opt/local/lib.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ INSTALL                |  8 +++++
+ meson.build            | 17 ++++++++++
+ src/shared-library.cpp | 74 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 99 insertions(+)
+
+diff --git a/INSTALL b/INSTALL
+index 97c6853..49c32ae 100644
+--- a/INSTALL
++++ b/INSTALL
+@@ -14,3 +14,11 @@ $ ninja -C build
+ To install use:
+ 
+ $ [DESTDIR=<destdir>] ninja -C build install
++
++macOS
++-----
++
++The x11-* and wayland-* flavors can be built on macOS against Mesa.
++Libraries are looked up by their .dylib names, first in DYLD_LIBRARY_PATH, then
++through the default dyld search, and then in the install prefix and the
++pkg-config libdirs of egl, glesv2 and gl.
+diff --git a/meson.build b/meson.build
+index c04135f..20617ad 100644
+--- a/meson.build
++++ b/meson.build
+@@ -77,6 +77,23 @@ if need_dispmanx
+     bcm_host_dep = dependency('bcm_host')
+ endif
+ 
++if host_machine.system() == 'darwin'
++    library_dirs = [join_paths(get_option('prefix'), get_option('libdir'))]
++    if need_egl or need_glx
++        foreach pc : ['egl', 'glesv2', 'gl']
++            pc_dep = dependency(pc, method : 'pkg-config', required : false)
++            if pc_dep.found()
++                pc_libdir = pc_dep.get_pkgconfig_variable('libdir')
++                if not library_dirs.contains(pc_libdir)
++                    library_dirs += pc_libdir
++                endif
++            endif
++        endforeach
++    endif
++    add_global_arguments('-DGLMARK2_LIBRARY_PATH="@0@"'.format(':'.join(library_dirs)),
++                         language : 'cpp')
++endif
++
+ if need_win32
+     add_global_arguments('-D_USE_MATH_DEFINES', language : 'cpp')
+     add_global_arguments('-DWIN32', language : 'cpp')
+diff --git a/src/shared-library.cpp b/src/shared-library.cpp
+index 8fd6292..06463f2 100644
+--- a/src/shared-library.cpp
++++ b/src/shared-library.cpp
+@@ -29,6 +29,73 @@
+ #include <dlfcn.h>
+ #endif
+ 
++#if defined(__APPLE__)
++#include <cstdlib>
++#include <sstream>
++#include <string>
++
++namespace
++{
++
++/* libfoo.so -> libfoo.dylib, libfoo.so.N -> libfoo.N.dylib */
++std::string
++darwin_library_name(const std::string &name)
++{
++    size_t pos = name.rfind(".so");
++    if (pos == std::string::npos ||
++        (pos + 3 < name.size() && name[pos + 3] != '.'))
++        return name;
++
++    return name.substr(0, pos) + name.substr(pos + 3) + ".dylib";
++}
++
++void *
++darwin_dlopen_from(const char *dir_list, std::initializer_list<const char*> lib_names,
++                   int flags)
++{
++    std::istringstream dirs(dir_list);
++    std::string dir;
++
++    while (std::getline(dirs, dir, ':')) {
++        if (dir.empty())
++            continue;
++        for (const char *lib_name : lib_names) {
++            std::string name(darwin_library_name(lib_name));
++            if (name.find('/') != std::string::npos)
++                continue;
++            void *handle = dlopen((dir + "/" + name).c_str(), flags);
++            if (handle)
++                return handle;
++        }
++    }
++
++    return nullptr;
++}
++
++void *
++darwin_dlopen(std::initializer_list<const char*> lib_names)
++{
++    const int flags = RTLD_NOW | RTLD_NODELETE;
++    void *handle = nullptr;
++
++    const char *env_path = getenv("DYLD_LIBRARY_PATH");
++    if (env_path)
++        handle = darwin_dlopen_from(env_path, lib_names, flags);
++
++    for (auto it = lib_names.begin(); !handle && it != lib_names.end(); ++it)
++        handle = dlopen(darwin_library_name(*it).c_str(), flags);
++
++#ifdef GLMARK2_LIBRARY_PATH
++    if (!handle)
++        handle = darwin_dlopen_from(GLMARK2_LIBRARY_PATH, lib_names, flags);
++#endif
++
++    return handle;
++}
++
++}
++#endif
++
+ /******************
+  * Public methods *
+  ******************/
+@@ -43,6 +110,8 @@ bool SharedLibrary::open(const char *libName)
+ {
+ #if defined(WIN32)
+     handle_ = LoadLibraryA(libName);
++#elif defined(__APPLE__)
++    handle_ = darwin_dlopen({libName});
+ #else
+     handle_ = dlopen(libName, RTLD_NOW | RTLD_NODELETE);
+ #endif
+@@ -51,12 +120,17 @@ bool SharedLibrary::open(const char *libName)
+ 
+ bool SharedLibrary::open_from_alternatives(std::initializer_list<const char*> alt_names)
+ {
++#if defined(__APPLE__)
++    handle_ = darwin_dlopen(alt_names);
++    return (handle_ != nullptr);
++#else
+     for (const char *name : alt_names) {
+         if (open(name))
+             return true;
+     }
+ 
+     return false;
++#endif
+ }
+ 
+ void SharedLibrary::close()
