@@ -7,6 +7,12 @@
 
 PortGroup       qt6_info 1.0
 
+# Mac OS X 10.6 and earlier: Qt 6 headers need C++17, which selects a recent GCC
+# (set here rather than in the callback so the compiler dependency follows it)
+if {${os.platform} eq "darwin" && ${os.major} < 11} {
+    compiler.cxx_standard   2017
+}
+
 # method used to find Qt 6 libraries
 # possible values:
 #     qt_dirs:        set the Q{...}_DIR environment variables
@@ -42,6 +48,8 @@ proc qt6::depends_lib_trace {opt action args} {
 }
 
 proc qt6::callback {} {
+    global os.platform os.major
+
     if { [option qt6.find_method] eq "none" } {
         # do nothing
         return
@@ -57,7 +65,22 @@ proc qt6::callback {} {
         return
     }
 
-    if { [option supported_archs] eq "" } {
+    # Mac OS X 10.6 and earlier: Qt is built with GCC for ppc and links Mesa's GL
+    set legacy [expr {${os.platform} eq "darwin" && ${os.major} < 11}]
+
+    if { ${legacy} } {
+        if { [option supported_archs] eq "" } {
+            supported_archs                 ppc
+        } else {
+            supported_archs-delete          arm64 i386 ppc64 x86_64
+        }
+        global cmake.prefix_path
+        if { [info exists cmake.prefix_path] } {
+            # otherwise FindOpenGL picks OpenGL.framework next to Mesa's libGL used by QtGui
+            configure.args-append           -DOPENGL_gl_LIBRARY=[option prefix]/lib/libGL.dylib \
+                                            -DOPENGL_INCLUDE_DIR=[option prefix]/include
+        }
+    } elseif { [option supported_archs] eq "" } {
         supported_archs                     arm64 x86_64
     } else {
         supported_archs-delete              i386 ppc ppc64
