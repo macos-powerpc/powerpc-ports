@@ -1,0 +1,608 @@
+Fix LuaJIT on PowerPC Darwin (Mac OS X, 32-bit).
+
+The PPC port assumes the SysV ABI. On Darwin:
+- callees own the caller linkage (0..23) and parameter save area (24..55);
+  move the VM frame, JIT spill/temp slots and the exit state above it,
+- r13 is callee-saved; save/restore it in the VM C frame,
+- FP args consume GPR words, no int64 regpair alignment, f1..f13 for args
+  (VM math.ldexp/frexp/modf, JIT calls, FFI calls and callbacks),
+- aggregates and complex are passed by value in GPRs and mirrored in the
+  parameter area,
+- no Mach-O CFI for vm_ppc, so use internal unwinding,
+- FFI data layout: bool is 4 bytes; fields other than the first one are
+  aligned to at most 4 bytes (power alignment), as gcc does.
+
+diff --git src/Makefile src/Makefile
+index 25acee6..a5701aa 100644
+--- src/Makefile
++++ src/Makefile
+@@ -494,6 +494,9 @@ ifeq (ppc,$(TARGET_LJARCH))
+   ifneq (,$(findstring LJ_ARCH_PPC_ELFV2 1,$(TARGET_TESTARCH)))
+     DASM_AFLAGS+= -D ELFV2
+   endif
++  ifeq (Darwin,$(TARGET_SYS))
++    DASM_AFLAGS+= -D OSX
++  endif
+ endif
+ endif
+ endif
+diff --git src/lj_arch.h src/lj_arch.h
+index 48bc5f5..6cc4b33 100644
+--- src/lj_arch.h
++++ src/lj_arch.h
+@@ -741,7 +741,7 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
+ #define LJ_NO_UNWIND		1
+ #endif
+ 
+-#if !LJ_NO_UNWIND && !defined(LUAJIT_UNWIND_INTERNAL) && (LJ_ABI_WIN || (defined(LUAJIT_UNWIND_EXTERNAL) && (defined(__GNUC__) || defined(__clang__))))
++#if !LJ_NO_UNWIND && !defined(LUAJIT_UNWIND_INTERNAL) && !(LJ_TARGET_PPC && LJ_TARGET_OSX) && (LJ_ABI_WIN || (defined(LUAJIT_UNWIND_EXTERNAL) && (defined(__GNUC__) || defined(__clang__))))
+ #define LJ_UNWIND_EXT		1
+ #else
+ #define LJ_UNWIND_EXT		0
+diff --git src/lj_asm_ppc.h src/lj_asm_ppc.h
+index 608e39e..0cee93e 100644
+--- src/lj_asm_ppc.h
++++ src/lj_asm_ppc.h
+@@ -269,6 +269,66 @@ static int asm_fusemadd(ASMState *as, IRIns *ir, PPCIns pi, PPCIns pir)
+ 
+ /* -- Calls --------------------------------------------------------------- */
+ 
++#if LJ_TARGET_OSX
++/* Generate a call to a C function (Darwin ABI). */
++static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
++{
++  uint32_t n, nargs = CCI_XNARGS(ci);
++  int32_t ofs = 24;  /* Offset of the current word in the parameter area. */
++  Reg fpr = REGARG_FIRSTFPR;
++  int vararg = (ci->flags & CCI_VARARG);
++  if ((void *)ci->func)
++    emit_call(as, (void *)ci->func);
++  for (n = 0; n < nargs; n++) {  /* Setup args. */
++    IRRef ref = args[n];
++    Reg gpr = REGARG_FIRSTGPR + (ofs-24)/4;
++    if (ref) {
++      IRIns *ir = IR(ref);
++      if (irt_isfp(ir->t)) {
++	int32_t sz = irt_isnum(ir->t) ? 8 : 4;
++	int inreg = 0;
++	if (fpr <= REGARG_LASTFPR) {
++	  lj_assertA(rset_test(as->freeset, fpr),
++		     "reg %d not free", fpr);  /* Already evicted. */
++	  ra_leftov(as, fpr, ref);
++	  fpr++;
++	  inreg = 1;
++	}
++	if (vararg || !inreg) {  /* Varargs are read from GPRs/stack. */
++	  Reg r = ra_alloc1(as, ref, RSET_FPR);
++	  if (vararg) {
++	    if (sz == 8 && gpr+1 <= REGARG_LASTGPR) {
++	      lj_assertA(rset_test(as->freeset, gpr+1), "reg %d not free", gpr+1);
++	      emit_tai(as, PPCI_LWZ, gpr+1, RID_SP, ofs+4);
++	    }
++	    if (gpr <= REGARG_LASTGPR) {
++	      lj_assertA(rset_test(as->freeset, gpr), "reg %d not free", gpr);
++	      emit_tai(as, PPCI_LWZ, gpr, RID_SP, ofs);
++	    }
++	  }
++	  emit_spstore(as, ir, r, ofs);
++	}
++	ofs += sz;
++      } else {
++	if (gpr <= REGARG_LASTGPR) {
++	  lj_assertA(rset_test(as->freeset, gpr),
++		     "reg %d not free", gpr);  /* Already evicted. */
++	  ra_leftov(as, gpr, ref);
++	} else {
++	  Reg r = ra_alloc1(as, ref, RSET_GPR);
++	  emit_spstore(as, ir, r, ofs);
++	}
++	ofs += 4;
++      }
++    } else {
++      ofs += 4;
++    }
++    checkmclim(as);
++  }
++  if (vararg)  /* Vararg calls need to know about FPR use. */
++    emit_tab(as, fpr == REGARG_FIRSTFPR ? PPCI_CRXOR : PPCI_CREQV, 6, 6, 6);
++}
++#else
+ /* Generate a call to a C function. */
+ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
+ {
+@@ -324,6 +384,7 @@ static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
+     emit_tab(as, fpr == REGARG_FIRSTFPR ? PPCI_CRXOR : PPCI_CREQV, 6, 6, 6);
+ #endif
+ }
++#endif
+ 
+ /* Setup result reg/sp for call. Evict scratch regs. */
+ static void asm_setupresult(ASMState *as, IRIns *ir, const CCallInfo *ci)
+@@ -2260,6 +2321,12 @@ static Reg asm_setup_call_slots(ASMState *as, IRIns *ir, const CCallInfo *ci)
+ {
+   IRRef args[CCI_NARGS_MAX*2];
+   uint32_t i, nargs = CCI_XNARGS(ci);
++#if LJ_TARGET_OSX
++  int nslots = 6;  /* All args have a slot in the parameter area. */
++  asm_collectargs(as, ir, ci, args);
++  for (i = 0; i < nargs; i++)
++    nslots += (args[i] && irt_isnum(IR(args[i])->t)) ? 2 : 1;
++#else
+   int nslots = 2, ngpr = REGARG_NUMGPR, nfpr = REGARG_NUMFPR;
+   asm_collectargs(as, ir, ci, args);
+   for (i = 0; i < nargs; i++)
+@@ -2268,6 +2335,7 @@ static Reg asm_setup_call_slots(ASMState *as, IRIns *ir, const CCallInfo *ci)
+     } else {
+       if (ngpr > 0) ngpr--; else nslots++;
+     }
++#endif
+   if (nslots > as->evenspill)  /* Leave room for args in stack slots. */
+     as->evenspill = nslots;
+   return (!LJ_SOFTFP && irt_isfp(ir->t)) ? REGSP_HINT(RID_FPRET) :
+diff --git src/lj_ccall.c src/lj_ccall.c
+index a0993fc..9f5e150 100644
+--- src/lj_ccall.c
++++ src/lj_ccall.c
+@@ -370,6 +370,47 @@
+ #endif
+ 
+ 
++#elif LJ_TARGET_PPC && LJ_TARGET_OSX
++/* -- PPC/Darwin calling conventions -------------------------------------- */
++
++#define CCALL_HANDLE_STRUCTRET \
++  cc->retref = 1;  /* Return all structs by reference. */ \
++  cc->gpr[ngpr++] = (GPRArg)dp;
++
++#define CCALL_HANDLE_COMPLEXRET \
++  /* Complex values are returned in 2 or 4 GPRs. */ \
++  cc->retref = 0;
++
++#define CCALL_HANDLE_COMPLEXRET2 \
++  memcpy(dp, sp, ctr->size);  /* Copy complex from GPRs. */
++
++#define CCALL_HANDLE_STRUCTARG \
++  /* Pass all structs by value. */
++
++#define CCALL_HANDLE_COMPLEXARG \
++  /* Pass complex by value, like structs. */
++
++/* Every argument occupies parameter words, which map to GPRs, then stack. */
++#define CCALL_HANDLE_REGARG \
++  if (isfp && !isva && nfpr < CCALL_NARG_FPR) { \
++    dp = &cc->fpr[nfpr++]; \
++    d = ctype_get(cts, CTID_DOUBLE);  /* FPRs always hold doubles. */ \
++  } else { \
++    dp = &cc->gpr[ngpr];  /* Contiguous with cc->stack. */ \
++    if (ctype_isstruct(d->info) && sz < 3) \
++      dp = (uint8_t *)dp + CTSIZE_PTR - sz;  /* Right-justify. */ \
++  } \
++  ngpr += n; \
++  if (ngpr > maxgpr) { \
++    nsp = (ngpr - maxgpr) * CTSIZE_PTR; \
++    if (nsp > CCALL_SIZE_STACK) goto err_nyi;  /* Too many arguments. */ \
++  } \
++  goto done;
++
++#define CCALL_HANDLE_RET \
++  if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
++    ctr = ctype_get(cts, CTID_DOUBLE);  /* FPRs always hold doubles. */
++
+ #elif LJ_TARGET_PPC
+ /* -- PPC calling conventions --------------------------------------------- */
+ 
+@@ -1359,6 +1400,9 @@ static int ccall_set_args(lua_State *L, CTState *cts, CType *ct,
+       else
+ 	cc->fpr[ngpr-1].l[0] = cc->gpr[ngpr-1];
+     }
++#elif LJ_TARGET_PPC && LJ_TARGET_OSX
++    if (isva && isfp && nfpr < CCALL_NARG_FPR)
++      memcpy(&cc->fpr[nfpr++], dp, sizeof(double));  /* Mirror in FPR. */
+ #else
+     UNUSED(isva);
+ #endif
+diff --git src/lj_ccall.h src/lj_ccall.h
+index e1f6c23..81406ec 100644
+--- src/lj_ccall.h
++++ src/lj_ccall.h
+@@ -86,6 +86,19 @@ typedef union FPRArg {
+   struct { LJ_ENDIAN_LOHI(uint32_t lo; , uint32_t hi;) };
+ } FPRArg;
+ 
++#elif LJ_TARGET_PPC && LJ_TARGET_OSX
++
++#define CCALL_NARG_GPR		8
++#define CCALL_NARG_FPR		13
++#define CCALL_NRET_GPR		4	/* For complex double. */
++#define CCALL_NRET_FPR		1
++#define CCALL_SPS_EXTRA		16	/* Linkage + parameter area + saves. */
++#define CCALL_SPS_FREE		0
++#define CCALL_ALIGN_STACKARG	0
++
++typedef intptr_t GPRArg;
++typedef double FPRArg;
++
+ #elif LJ_TARGET_PPC
+ 
+ #define CCALL_NARG_GPR		8
+diff --git src/lj_ccallback.c src/lj_ccallback.c
+index d98d4f2..ecb4661 100644
+--- src/lj_ccallback.c
++++ src/lj_ccallback.c
+@@ -517,6 +517,22 @@ void lj_ccallback_mcode_free(CTState *cts)
+     } \
+   }
+ 
++#elif LJ_TARGET_PPC && LJ_TARGET_OSX
++
++/* GPR args are homed by lj_vm_ffi_callback, so all words are on the stack. */
++#define CALLBACK_HANDLE_REGARG \
++  UNUSED(ngpr); UNUSED(maxgpr); \
++  if (isfp && nfpr < CCALL_NARG_FPR) { \
++    sp = &cts->cb.fpr[nfpr++]; \
++    cta = ctype_get(cts, CTID_DOUBLE);  /* FPRs always hold doubles. */ \
++    nsp += n; \
++    goto done; \
++  }
++
++#define CALLBACK_HANDLE_RET \
++  if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
++    *(double *)dp = *(float *)dp;  /* FPRs always hold doubles. */
++
+ #elif LJ_TARGET_PPC
+ 
+ #define CALLBACK_HANDLE_GPR \
+diff --git src/lj_cconv.c src/lj_cconv.c
+index 091675c..b6c7a8f 100644
+--- src/lj_cconv.c
++++ src/lj_cconv.c
+@@ -145,10 +145,12 @@ void lj_cconv_ct_ct(CTState *cts, CType *d, CType *s,
+ 
+   switch (cconv_idx2(dinfo, sinfo)) {
+   /* Destination is a bool. */
+-  case CCX(B, B):
++  case CCX(B, B): {
+     /* Source operand is already normalized. */
+-    if (dsize == 1) *dp = *sp; else *(int *)dp = *sp;
++    uint8_t b = ssize == 1 ? *sp : (uint8_t)(*(int *)sp != 0);
++    if (dsize == 1) *dp = b; else *(int *)dp = b;
+     break;
++    }
+   case CCX(B, I): {
+     MSize i;
+     uint8_t b = 0;
+diff --git src/lj_cparse.c src/lj_cparse.c
+index 56e3e84..cf6c680 100644
+--- src/lj_cparse.c
++++ src/lj_cparse.c
+@@ -1256,11 +1256,15 @@ static CTypeID cp_struct_name(CPState *cp, CPDecl *sdecl, CTInfo info)
+ }
+ 
+ /* Determine field alignment. */
+-static CTSize cp_field_align(CPState *cp, CType *ct, CTInfo info)
++static CTSize cp_field_align(CPState *cp, CType *ct, CTInfo info, int first)
+ {
+   CTSize align = ctype_align(info);
+-  UNUSED(cp); UNUSED(ct);
+-#if (LJ_TARGET_X86 && !LJ_ABI_WIN) || (LJ_TARGET_ARM && __APPLE__)
++  UNUSED(cp); UNUSED(ct); UNUSED(first);
++#if LJ_TARGET_PPC && LJ_TARGET_OSX
++  /* Darwin/PPC32 limits 8 byte alignment to 2^2, except for the first field. */
++  if (align == 3 && !first && !(info & CTFP_ALIGNED))
++    align = 2;
++#elif (LJ_TARGET_X86 && !LJ_ABI_WIN) || (LJ_TARGET_ARM && __APPLE__)
+   /* The SYSV i386 and iOS ABIs limit alignment of non-vector fields to 2^2. */
+   if (align > 2 && !(info & CTFP_ALIGNED)) {
+     if (ctype_isarray(info) && !(info & CTF_VECTOR)) {
+@@ -1284,6 +1288,7 @@ static void cp_struct_layout(CPState *cp, CTypeID sid, CTInfo sattr)
+   CType *sct = ctype_get(cp->cts, sid);
+   CTInfo sinfo = sct->info;
+   CTypeID fieldid = sct->sib;
++  int first = 1;
+   while (fieldid) {
+     CType *ct = ctype_get(cp->cts, fieldid);
+     CTInfo attr = ct->size;  /* Field declaration attributes (temp.). */
+@@ -1303,7 +1308,8 @@ static void cp_struct_layout(CPState *cp, CTypeID sid, CTInfo sattr)
+ 	  cp_err(cp, LJ_ERR_FFI_INVSIZE);
+ 	csz = sz = 0;  /* Treat a[] and a[?] as zero-sized. */
+       }
+-      align = cp_field_align(cp, ct, info);
++      align = cp_field_align(cp, ct, info, first);
++      first = 0;
+       if (((attr|sattr) & CTFP_PACKED) ||
+ 	  ((attr & CTFP_ALIGNED) && ctype_align(attr) > align))
+ 	align = ctype_align(attr);
+@@ -1576,9 +1582,13 @@ end_decl:
+ 	cp_errmsg(cp, 0, LJ_ERR_FFI_INVTYPE);
+       info |= CTF_BOOL;
+       if (!(cds & CDF_SIGNED)) info |= CTF_UNSIGNED;
++#if LJ_TARGET_PPC && LJ_TARGET_OSX
++      sz = 4;  /* Darwin/PPC32 bools are int-sized. */
++#else
+       if (!sz) {
+ 	sz = 1;
+       }
++#endif
+     } else if ((cds & CDF_FP)) {
+       info = CTINFO(CT_NUM, CTF_FP);
+       if ((cds & CDF_LONG)) sz = sizeof(long double);
+diff --git src/lj_crecord.c src/lj_crecord.c
+index 4be36ec..5c21955 100644
+--- src/lj_crecord.c
++++ src/lj_crecord.c
+@@ -569,7 +569,8 @@ static TRef crec_tv_ct(jit_State *J, CType *s, CTypeID sid, TRef sp)
+     if (t == IRT_CDATA)
+       goto err_nyi;  /* NYI: copyval of >64 bit integers. */
+     tr = emitir(IRT(IR_XLOAD, t), sp, 0);
+-    if (t == IRT_FLOAT || t == IRT_U32) {  /* Keep uint32_t/float as numbers. */
++    if ((t == IRT_FLOAT || t == IRT_U32) && !(sinfo & CTF_BOOL)) {
++      /* Keep uint32_t/float as numbers. */
+       return emitconv(tr, IRT_NUM, t, 0);
+     } else if (t == IRT_I64 || t == IRT_U64) {  /* Box 64 bit integer. */
+       sp = tr;
+diff --git src/lj_frame.h src/lj_frame.h
+index 4f8e886..aee5828 100644
+--- src/lj_frame.h
++++ src/lj_frame.h
+@@ -228,6 +228,15 @@ enum { LJ_CONT_TAILCALL, LJ_CONT_FFI_CALLBACK };  /* Special continuations. */
+ #define CFRAME_OFS_MULTRES	456
+ #define CFRAME_SIZE		400
+ #define CFRAME_SHIFT_MULTRES	3
++#elif LJ_TARGET_OSX
++#define CFRAME_OFS_ERRF		96
++#define CFRAME_OFS_NRES		92
++#define CFRAME_OFS_PREV		88
++#define CFRAME_OFS_L		84
++#define CFRAME_OFS_PC		80
++#define CFRAME_OFS_MULTRES	76
++#define CFRAME_SIZE		336
++#define CFRAME_SHIFT_MULTRES	3
+ #else
+ #define CFRAME_OFS_ERRF		48
+ #define CFRAME_OFS_NRES		44
+diff --git src/lj_opt_split.c src/lj_opt_split.c
+index 32160c9..2f364c1 100644
+--- src/lj_opt_split.c
++++ src/lj_opt_split.c
+@@ -744,7 +744,7 @@ static void split_ir(jit_State *J)
+       }
+       hiref = hisubst[ir->op2];
+       if (hiref) {
+-#if !LJ_TARGET_X86
++#if !LJ_TARGET_X86 && !(LJ_TARGET_PPC && LJ_TARGET_OSX)
+ 	int carg = 0;
+ 	IRIns *cir;
+ 	for (cir = IR(nir->op1); cir->o == IR_CARG; cir = IR(cir->op1))
+diff --git src/lj_target_ppc.h src/lj_target_ppc.h
+index 540f186..7a6bd8d 100644
+--- src/lj_target_ppc.h
++++ src/lj_target_ppc.h
+@@ -76,8 +76,13 @@ enum {
+ #define REGARG_LASTGPR		RID_R10
+ #define REGARG_NUMGPR		8
+ #define REGARG_FIRSTFPR		RID_F1
++#if LJ_TARGET_OSX
++#define REGARG_LASTFPR		RID_F13
++#define REGARG_NUMFPR		13
++#else
+ #define REGARG_LASTFPR		RID_F8
+ #define REGARG_NUMFPR		8
++#endif
+ 
+ /* -- Spill slots --------------------------------------------------------- */
+ 
+@@ -91,15 +96,23 @@ enum {
+ ** [sp+ 8] tmphi word / tmp dword, parameter area for callee
+ ** [sp+ 4] tmpw, LR of callee
+ ** [sp+ 0] stack chain
++**
++** Darwin: everything is moved up by 48 bytes, since callees own the
++** linkage area (sp+0..23) and the parameter save area (sp+24..55).
+ */
+-#define SPS_FIXED	7
+-#define SPS_FIRST	4
++#if LJ_TARGET_OSX
++#define SPS_OFS_ABI	48
++#else
++#define SPS_OFS_ABI	0
++#endif
++#define SPS_FIXED	(7+SPS_OFS_ABI/4)
++#define SPS_FIRST	(4+SPS_OFS_ABI/4)
+ 
+ /* Stack offsets for temporary slots. Used for FP<->int conversions etc. */
+-#define SPOFS_TMPW	4
+-#define SPOFS_TMP	8
+-#define SPOFS_TMPHI	8
+-#define SPOFS_TMPLO	12
++#define SPOFS_TMPW	(4+SPS_OFS_ABI)
++#define SPOFS_TMP	(8+SPS_OFS_ABI)
++#define SPOFS_TMPHI	(8+SPS_OFS_ABI)
++#define SPOFS_TMPLO	(12+SPS_OFS_ABI)
+ 
+ #define sps_scale(slot)		(4 * (int32_t)(slot))
+ #define sps_align(slot)		(((slot) - SPS_FIXED + 3) & ~3)
+diff --git src/vm_ppc.dasc src/vm_ppc.dasc
+index 5f70bb1..2829006 100644
+--- src/vm_ppc.dasc
++++ src/vm_ppc.dasc
+@@ -276,6 +276,36 @@
+ |.define EXIT_OFFSET,	112
+ |
+ |.endif
++|.elif OSX
++|
++|// Darwin: callees may use the linkage and parameter save areas.
++|.define SAVE_LR,	344(sp) // In linkage area of caller.
++|.define CFRAME_SPACE,	336     // Delta for sp.
++|// Back chain for sp:	336(sp) <-- sp entering interpreter
++|.define SAVE_FPR_,	184     // .. 184+18*8: 64 bit FPR saves.
++|.define SAVE_GPR_,	112     // .. 112+18*4: 32 bit GPR saves.
++|.define SAVE_R13,	104(sp) // r13 is callee-saved on Darwin.
++|.define SAVE_CR,	100(sp) // 32 bit CR save.
++|.define SAVE_ERRF,	96(sp)  // 32 bit C frame info.
++|.define SAVE_NRES,	92(sp)
++|.define SAVE_CFRAME,	88(sp)
++|.define SAVE_L,	84(sp)
++|.define SAVE_PC,	80(sp)
++|.define SAVE_MULTRES,	76(sp)
++|.define UNUSED1,	72(sp)
++|.define TMPD_LO,	68(sp)
++|.define TMPD_HI,	64(sp)
++|.define TONUM_LO,	60(sp)
++|.define TONUM_HI,	56(sp)
++|// Parameter save area:	24..55(sp)
++|// Linkage area:	0..23(sp)	<-- sp while in interpreter
++|
++|.define TMPD_BLO,	71(sp)
++|.define TMPD,		TMPD_HI
++|.define TONUM_D,	TONUM_HI
++|
++|.define EXIT_OFFSET,	64
++|
+ |.else
+ |
+ |.if FPU
+@@ -372,6 +402,9 @@
+ |  save_ 23; save_ 24; save_ 25
+ |  mfcr r0
+ |  save_ 26; save_ 27; save_ 28; save_ 29; save_ 30; save_ 31
++|.if OSX
++|  stw r13, SAVE_R13
++|.endif
+ |.if GPR64
+ |  std r0, SAVE_CR
+ |.else
+@@ -397,6 +430,9 @@
+ |  rest_ 20; rest_ 21; rest_ 22; rest_ 23; rest_ 24; rest_ 25
+ |.if PPE; mtocrf 0x10, r12; .endif
+ |  rest_ 26; rest_ 27; rest_ 28; rest_ 29; rest_ 30; rest_ 31
++|.if OSX
++|  lwz r13, SAVE_R13
++|.endif
+ |.if PPE; mtocrf 0x08, r12; .endif
+ |  addi sp, sp, CFRAME_SPACE
+ |.endmacro
+@@ -2341,7 +2377,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |   lwz TMP1, WORD_HI+8(BASE)
+   |.if GPR64
+   |    lwz CARG2, WORD_LO+8(BASE)
+-  |.elif FPU
++  |.elif FPU and not OSX
+   |    lwz CARG1, WORD_LO+8(BASE)
+   |.else
+   |    lwz CARG3, WORD_LO+8(BASE)
+@@ -2353,6 +2389,8 @@ static void build_subroutines(BuildCtx *ctx)
+   |.ffunc_nn math_ldexp
+   |.if GPR64
+   |  toint CARG2, FARG2
++  |.elif OSX
++  |  toint CARG3, FARG2
+   |.else
+   |  toint CARG1, FARG2
+   |.endif
+@@ -2363,7 +2401,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |.ffunc_n math_frexp
+   |.if GPR64
+   |  la CARG2, DISPATCH_GL(tmptv)(DISPATCH)
+-  |.elif FPU
++  |.elif FPU and not OSX
+   |  la CARG1, DISPATCH_GL(tmptv)(DISPATCH)
+   |.else
+   |  la CARG3, DISPATCH_GL(tmptv)(DISPATCH)
+@@ -2393,7 +2431,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |.ffunc_n math_modf
+   |.if GPR64
+   |  la CARG2, -8(BASE)
+-  |.elif FPU
++  |.elif FPU and not OSX
+   |  la CARG1, -8(BASE)
+   |.else
+   |  la CARG3, -8(BASE)
+@@ -3624,7 +3662,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |   .FPU stfd f7, CTSTATE->cb.fpr[6]
+   |  stp r10, CTSTATE->cb.gpr[7]
+   |   .FPU stfd f8, CTSTATE->cb.fpr[7]
+-  |  .if GPR64
++  |  .if GPR64 or OSX
+   |   stfd f9, CTSTATE->cb.fpr[8]
+   |   stfd f10, CTSTATE->cb.fpr[9]
+   |   stfd f11, CTSTATE->cb.fpr[10]
+@@ -3635,6 +3673,17 @@ static void build_subroutines(BuildCtx *ctx)
+   |  addi TMP0, sp, CFRAME_SPACE+96
+   |  .elif GPR64
+   |  addi TMP0, sp, CFRAME_SPACE+112
++  |  .elif OSX
++  |  // Home GPR args in the parameter area of the caller.
++  |  stw r3, CFRAME_SPACE+24(sp)
++  |  stw r4, CFRAME_SPACE+28(sp)
++  |  stw r5, CFRAME_SPACE+32(sp)
++  |  stw r6, CFRAME_SPACE+36(sp)
++  |  stw r7, CFRAME_SPACE+40(sp)
++  |  stw r8, CFRAME_SPACE+44(sp)
++  |  stw r9, CFRAME_SPACE+48(sp)
++  |  stw r10, CFRAME_SPACE+52(sp)
++  |  addi TMP0, sp, CFRAME_SPACE+24
+   |  .else
+   |  addi TMP0, sp, CFRAME_SPACE+8
+   |  .endif
+@@ -3708,6 +3757,8 @@ static void build_subroutines(BuildCtx *ctx)
+   |  neg TMP1, TMP1
+   |  .if GPR64
+   |    std TMP0, 16(sp)
++  |  .elif OSX
++  |    stw TMP0, 8(sp)
+   |  .else
+   |    stw TMP0, 4(sp)
+   |  .endif
+@@ -3734,6 +3785,8 @@ static void build_subroutines(BuildCtx *ctx)
+   |    la TMP2, 96(sp)
+   |  .elif GPR64
+   |    la TMP2, 112(sp)
++  |  .elif OSX
++  |    la TMP2, 56(sp)			// Stack args follow the parameter area.
+   |  .else
+   |    la TMP2, 8(sp)
+   |  .endif
+@@ -3752,7 +3805,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  .FPU lfd f6, CCSTATE->fpr[5]
+   |  .FPU lfd f7, CCSTATE->fpr[6]
+   |  .FPU lfd f8, CCSTATE->fpr[7]
+-  |  .if GPR64
++  |  .if GPR64 or OSX
+   |  .FPU lfd f9, CCSTATE->fpr[8]
+   |  .FPU lfd f10, CCSTATE->fpr[9]
+   |  .FPU lfd f11, CCSTATE->fpr[10]
+@@ -3773,7 +3826,20 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lp r8, CCSTATE->gpr[5]
+   |  lp r9, CCSTATE->gpr[6]
+   |  lp r10, CCSTATE->gpr[7]
++  |  .if OSX
++  |  // Aggregates may be read from the parameter area, so mirror all GPRs.
++  |  stw CARG2, 28(sp)
++  |  stw CARG3, 32(sp)
++  |  stw CARG4, 36(sp)
++  |  stw CARG5, 40(sp)
++  |  stw r8, 44(sp)
++  |  stw r9, 48(sp)
++  |  stw r10, 52(sp)
++  |  .endif
+   |  lp CARG1, CCSTATE->gpr[0]		// Do this last, since CCSTATE is CARG1.
++  |  .if OSX
++  |  stw CARG1, 24(sp)
++  |  .endif
+   |   bctrl
+   |   .toc lp TOCREG, SAVE_TOC
+   |  .if GPR64
+@@ -3783,8 +3849,12 @@ static void build_subroutines(BuildCtx *ctx)
+   |  .else
+   |   lwz CCSTATE:TMP1, -8(r14)
+   |   lwz TMP2, -4(r14)
++  |  .if OSX
++  |   lwz TMP0, 8(r14)
++  |  .else
+   |   lwz TMP0, 4(r14)
+   |  .endif
++  |  .endif
+   |  stp CARG1, CCSTATE:TMP1->gpr[0]
+   |  .FPU stfd FARG1, CCSTATE:TMP1->fpr[0]
+   |  stp CARG2, CCSTATE:TMP1->gpr[1]
