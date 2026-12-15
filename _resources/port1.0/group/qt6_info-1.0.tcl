@@ -35,7 +35,8 @@ namespace eval  qt6             {}
 # please keep in order with the most recent Qt and OS versions with the lowest indices
 #
 set qt6::available_versions {
-    qt6     {6.11  {25 24 23}}
+    qt6     {6.12  {27 25 24 23 10}}
+    qt611   {6.11  {27 25 24 23}}
     qt610   {6.10  {25 24 23}}
     qt69    {6.9   {25 24 23}}
     qt68    {6.8   {24 23}}
@@ -373,4 +374,15 @@ array set qt6::components {
         lib/cmake/Qt6Sql/Qt6Sql_QMYSQLDriverPlugin.cmake
         "-plugin"
     }
+}
+
+# Mac OS X 10.6 and earlier: Qt is built with -no-framework, so look for the dylib instead
+if {${os.platform} eq "darwin" && ${os.major} < 11} {
+    foreach {qt6_module qt6_module_info} [array get qt6::components] {
+        if {[regexp {^libexec/qt6/lib/Qt([^/.]+)\.framework/} [lindex ${qt6_module_info} 2] -> qt6_lib]} {
+            set qt6::components(${qt6_module}) \
+                [lreplace ${qt6_module_info} 2 2 libexec/qt6/lib/libQt6${qt6_lib}.dylib]
+        }
+    }
+    unset -nocomplain qt6_module qt6_module_info qt6_lib
 }

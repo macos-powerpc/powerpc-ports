@@ -20,7 +20,12 @@ default qt6.spec_cmd "-spec "
 configure.cmd           ${qt6.dir}/bin/qmake
 configure.pre_args-replace \
                         --prefix=${prefix} "PREFIX=${prefix}"
-configure.args-append   "${qt6.spec_cmd}macx-clang"
+if {${os.platform} eq "darwin" && ${os.major} < 11} {
+    # Mac OS X 10.6 and earlier: Qt is built with GCC
+    configure.args-append   "${qt6.spec_cmd}macx-g++"
+} else {
+    configure.args-append   "${qt6.spec_cmd}macx-clang"
+}
 
 platform macosx {
     # Use Xcode if CLT doesn't ship with an SDK
@@ -86,7 +91,8 @@ pre-configure {
     set qmake6_l_flags     [join ${qmake6_l_flags}     " "]
 
     # see https://trac.macports.org/ticket/59128 for `${configure.cxx_stdlib} ne ""` test
-    if { ${configure.cxx_stdlib} ne "libc++" && ${configure.cxx_stdlib} ne "" } {
+    # -stdlib= is a clang option; GCC always uses its own libstdc++
+    if { [string match *clang* ${configure.compiler}] && ${configure.cxx_stdlib} ne "libc++" && ${configure.cxx_stdlib} ne "" } {
         # override C++ flags set in ${prefix}/libexec/qt6/mkspecs/common/clang-mac.conf
         #    so value of ${configure.cxx_stdlib} can always be used
         puts ${cache} QMAKE_CXXFLAGS-=-stdlib=libc++
