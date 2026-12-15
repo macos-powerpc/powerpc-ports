@@ -1,5 +1,5 @@
 # -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
-#
+
 # This portgroup defines standard settings when using qmake.
 #
 # Usage:
@@ -30,7 +30,7 @@ if {${os.platform} eq "darwin" && ${os.major} < 11} {
 platform macosx {
     # Use Xcode if CLT doesn't ship with an SDK
     # See: https://trac.macports.org/ticket/58779
-    if { !${use_xcode} && ![file exists ${configure.developer_dir}/SDKs] } {
+    if {!${use_xcode} && ![file exists ${configure.developer_dir}/SDKs]} {
         use_xcode yes
     }
 }
@@ -41,7 +41,7 @@ pre-configure {
     ui_debug "QT6 Qmake Cache ${cache_file}"
     if {[variant_exists universal] && [variant_isset universal]} {
         puts ${cache} "QMAKE_APPLE_DEVICE_ARCHS=${configure.universal_archs}"
-    } elseif { ${configure.build_arch} ne "" } {
+    } elseif {${configure.build_arch} ne ""} {
         puts ${cache} "QMAKE_APPLE_DEVICE_ARCHS=${configure.build_arch}"
     } else {
         # If `supported_archs` is `noarch`, `configure.build_arch` can be empty (see e.g. qt6-qtbase-docs).
@@ -53,12 +53,12 @@ pre-configure {
 
     # https://github.com/qt/qtbase/commit/d64940891dffcb951f4b76426490cbc94fb4aba7
     # Enable ccache support if active and available in given qt6 version
-    if { [option configure.ccache] } {
+    if {[option configure.ccache]} {
         puts ${cache} "CONFIG+=ccache"
     }
 
     # respect configure.compiler but still allow qmake to find correct Xcode clang based on SDK
-    if { ${configure.compiler} ne "clang" } {
+    if {${configure.compiler} ne "clang"} {
         puts ${cache} "QMAKE_CC=${configure.cc}"
         puts ${cache} "QMAKE_CXX=${configure.cxx}"
         puts ${cache} "QMAKE_LINK_C=${configure.cc}"
@@ -73,7 +73,7 @@ pre-configure {
     set qmake6_c_flags     [list]
     set qmake6_l_flags     [list]
     foreach flag ${configure.cxxflags} {
-        if { ${flag} eq "-D_GLIBCXX_USE_CXX11_ABI=0" } {
+        if {${flag} eq "-D_GLIBCXX_USE_CXX11_ABI=0"} {
             lappend qmake6_cxx11_flags ${flag}
         }
     }
@@ -92,7 +92,7 @@ pre-configure {
 
     # see https://trac.macports.org/ticket/59128 for `${configure.cxx_stdlib} ne ""` test
     # -stdlib= is a clang option; GCC always uses its own libstdc++
-    if { [string match *clang* ${configure.compiler}] && ${configure.cxx_stdlib} ne "libc++" && ${configure.cxx_stdlib} ne "" } {
+    if {[string match *clang* ${configure.compiler}] && ${configure.cxx_stdlib} ne "libc++" && ${configure.cxx_stdlib} ne ""} {
         # override C++ flags set in ${prefix}/libexec/qt6/mkspecs/common/clang-mac.conf
         #    so value of ${configure.cxx_stdlib} can always be used
         puts ${cache} QMAKE_CXXFLAGS-=-stdlib=libc++
@@ -103,7 +103,6 @@ pre-configure {
     if {${qmake6_cxx11_flags} ne ""} {
         puts ${cache} QMAKE_CXXFLAGS+="${qmake6_cxx11_flags}"
     }
-
     if {${qmake6_cxx_flags} ne "" } {
         puts ${cache} QMAKE_CXXFLAGS+="${qmake6_cxx_flags}"
     }
@@ -134,20 +133,20 @@ pre-configure {
     }
 
     # determine if the user wants to build debug libraries
-    if { [variant_exists debug] && [variant_isset debug] } {
+    if {[variant_exists debug] && [variant_isset debug]} {
         set this_debug true
     } else {
         set this_debug false
     }
 
     # determine if qmake's default and user requests are compatible; override qmake if necessary
-    if { ${this_debug} && !${base_debug}  } {
+    if {${this_debug} && !${base_debug}} {
         puts ${cache} "QT_CONFIG+=debug_and_release build_all debug"
         puts ${cache} "CONFIG+=debug_and_release build_all"
         puts ${cache} "CONFIG-=release"
     }
 
-    if { !${this_debug} && ${base_debug}  } {
+    if {!${this_debug} && ${base_debug}} {
         puts ${cache} "QT_CONFIG-=debug_and_release build_all debug"
         puts ${cache} "CONFIG-=debug debug_and_release build_all"
         puts ${cache} "CONFIG+=release"
