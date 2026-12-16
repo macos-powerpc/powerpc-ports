@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 16 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ppc64: leave address space free when repacking prefill
+ weights
+
+The repacked prefill weights (FORGE_PPC_Q32R, on by default for Q8_0) are
+a second copy of each covered matrix that lives until exit. In a 32-bit
+process that copy can take the address space that later allocations
+need: Qwen3.5-0.8B Q8_0 with -c 32768 runs before the repack was added
+and aborts with "CPU malloc failed (host_mem_pool)" after it.
+
+On 32-bit builds, check after each repack allocation that a block of
+FORGE_PPC_Q32R_RESERVE MB (default 512) can still be mapped; if not, free
+it and stop repacking for the rest of the run. Matrices already repacked
+keep their copy; the others use the unrepacked kernels, which give the
+same results. 64-bit builds are unchanged.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/operators/cpu/arch/ppc64/gemv.h     | 22 +++++++++++++++++++---
+ src/operators/cpu/arch/ppc64/ppc_simd.h |  3 +++
+ 2 files changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/src/operators/cpu/arch/ppc64/gemv.h b/src/operators/cpu/arch/ppc64/gemv.h
+index 6e41373..3627f72 100644
+--- a/src/operators/cpu/arch/ppc64/gemv.h
++++ b/src/operators/cpu/arch/ppc64/gemv.h
+@@ -14,6 +14,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <sys/mman.h>
+ 
+ #include "cpu/common/thread_pool.h"
+ #include "../../common/quant_helpers.h"
+@@ -717,6 +718,7 @@ struct q32r_cache_t {
+     std::map<const void*, entry> map;
+     std::vector<void*> graveyard;
+     double secs = 0; size_t bytes = 0; int count = 0;
++    bool full = false;
+ };
+ inline void q32r_log_at_exit();
+ inline q32r_cache_t& q32r_cache() {
+@@ -730,8 +732,8 @@ inline q32r_cache_t& q32r_cache() {
+ inline void q32r_log_at_exit() {
+     q32r_cache_t& c = q32r_cache();
+     if (c.count)
+-        std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s\n", c.count,
+-                     c.bytes / 1048576.0, c.secs);
++        std::fprintf(stderr, "[ppc] q32 repack: %d matrices, %.1f MB, %.2f s%s\n", c.count,
++                     c.bytes / 1048576.0, c.secs, c.full ? " (stopped: address space)" : "");
+ }
+ 
+ // Fingerprint of 128-byte spans from 16 rows spread over the matrix plus the
+@@ -748,6 +750,15 @@ inline uint64_t q32r_fingerprint(const uint8_t* w, size_t row_bytes, int N) {
+     return h;
+ }
+ 
++inline bool q32r_headroom_ok() {
++    if (sizeof(void*) > 4 || g_ppc_q32r_reserve == 0) return true;
++    const size_t len = (size_t)g_ppc_q32r_reserve << 20;
++    void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (p == MAP_FAILED) return false;
++    munmap(p, len);
++    return true;
++}
++
+ // The repacked rows of w (row stride *rrow bytes), built on first use; nullptr
+ // when FORGE_PPC_Q32R does not cover this format or the allocation fails
+ // (callers then use the unrepacked kernels).
+@@ -767,13 +778,18 @@ static inline const uint8_t* q32r_get(const uint8_t* w, int K, int N, size_t* rr
+             return it->second.data;
+         }
+     }
++    if (c.full) return nullptr;
+     try {
+         c.graveyard.reserve(c.graveyard.size() + 1);  // so the move below cannot throw
+         const auto t0 = std::chrono::steady_clock::now();
+         const size_t rb = (size_t)(nb4 / 4) * q32r_group_bytes<SHIFT>();
+         // malloc + manual 128-byte alignment
+         void* base = std::malloc(rb * N + 127);
+-        if (base == nullptr) return nullptr;
++        if (base == nullptr || !q32r_headroom_ok()) {
++            std::free(base);
++            c.full = true;
++            return nullptr;
++        }
+         uint8_t* data = reinterpret_cast<uint8_t*>(((uintptr_t)base + 127) & ~(uintptr_t)127);
+         cpu::parallel_for_chunks(N, 16, [&](int n0, int n1) {
+             for (int n = n0; n < n1; ++n)
+diff --git a/src/operators/cpu/arch/ppc64/ppc_simd.h b/src/operators/cpu/arch/ppc64/ppc_simd.h
+index ce860e7..642941b 100644
+--- a/src/operators/cpu/arch/ppc64/ppc_simd.h
++++ b/src/operators/cpu/arch/ppc64/ppc_simd.h
+@@ -278,6 +278,9 @@ inline const int g_ppc_q32i = ppc_env_int("FORGE_PPC_Q32I", 1, 0, 1);
+ // lives until exit. 0.5B Q8_0: 384 MB extra. FORGE_PPC_Q32R_LOG=1 prints the repack totals at exit.
+ inline const int g_ppc_q32r = ppc_env_int("FORGE_PPC_Q32R", 1, 0, 2);
+ inline const int g_ppc_q32r_log = ppc_env_int("FORGE_PPC_Q32R_LOG", 0, 0, 1);
++// FORGE_PPC_Q32R_RESERVE: MB of address space a repack must leave free
++// (32-bit builds only; 0 = no check).
++inline const int g_ppc_q32r_reserve = ppc_env_int("FORGE_PPC_Q32R_RESERVE", 512, 0, 2048);
+ // FORGE_PPC_Q32W2=1: with repacked weights, two weight rows per pass over the
+ // four activation rows (dot_q32_w2x4r_range), so each activation load feeds
+ // two weight rows. Bit-identical; 0 = one row per pass (A/B only).
+-- 
+2.43.0
+
