@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: smithwicks-red <281441634+smithwicks-red@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:09:15 +0000
+Subject: [PATCH] rope, qwen3.5 GDN: hoist trig per position; row-wise gated
+ delta step
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01TDRqT72egs8Xrvo1Fbggwj
+---
+ .../layers/qwen35_linear_attention.cpp        |  80 +++++--
+ src/inference/layers/qwen35_rope.cpp          |  68 +++---
+ src/inference/layers/rope_executor.cpp        | 216 +++++++-----------
+ 3 files changed, 166 insertions(+), 198 deletions(-)
+
+diff --git a/src/inference/layers/qwen35_linear_attention.cpp b/src/inference/layers/qwen35_linear_attention.cpp
+index 84fd4c1..88c186a 100644
+--- a/src/inference/layers/qwen35_linear_attention.cpp
++++ b/src/inference/layers/qwen35_linear_attention.cpp
+@@ -75,36 +75,68 @@ void Qwen35LinearAttention::gated_delta_net_step(const float* q, const float* k,
+         const float* v_h = v + hv * head_v_dim;
+         float g = std::exp(gate[hv]);
+         float b = beta[hv];
++        float* o = output + hv * head_v_dim;
+ 
+-        for (int i = 0; i < head_v_dim * head_v_dim; ++i) {
+-            S[i] *= g;
+-        }
+-
+-        // delta = (v - S^T @ k) * beta, 采用 llama.cpp 的 sk[i] = sum_j(S[j,i] * k[j]) 约定
+-        std::vector<float> delta(head_v_dim);
+-        for (int i = 0; i < head_v_dim; ++i) {
+-            float sum = 0.0f;
+-            for (int j = 0; j < head_k_dim; ++j) {
+-                sum += S[j * head_v_dim + i] * k_h[j];
++        if (head_k_dim != head_v_dim || head_v_dim > 512) {
++            // Reference form (kept for unusual head shapes).
++            for (int i = 0; i < head_v_dim * head_v_dim; ++i)
++                S[i] *= g;
++            std::vector<float> delta(head_v_dim);
++            for (int i = 0; i < head_v_dim; ++i) {
++                float sum = 0.0f;
++                for (int j = 0; j < head_k_dim; ++j)
++                    sum += S[j * head_v_dim + i] * k_h[j];
++                delta[i] = (v_h[i] - sum) * b;
+             }
+-            delta[i] = (v_h[i] - sum) * b;
+-        }
+-
+-        // S[j,i] += k[j] * delta[i]
+-        for (int j = 0; j < head_v_dim; ++j) {
+-            for (int i = 0; i < head_k_dim; ++i) {
+-                S[j * head_v_dim + i] += k_h[j] * delta[i];
++            for (int j = 0; j < head_v_dim; ++j)
++                for (int i = 0; i < head_k_dim; ++i)
++                    S[j * head_v_dim + i] += k_h[j] * delta[i];
++            for (int i = 0; i < head_v_dim; ++i) {
++                float sum = 0.0f;
++                for (int j = 0; j < head_k_dim; ++j)
++                    sum += S[j * head_v_dim + i] * q_h[j];
++                o[i] = sum * scale;
+             }
++            return;
+         }
+ 
+-        // o[i] = sum_j(S[j,i] * q[j]) * scale
+-        float* o = output + hv * head_v_dim;
+-        for (int i = 0; i < head_v_dim; ++i) {
+-            float sum = 0.0f;
+-            for (int j = 0; j < head_k_dim; ++j) {
+-                sum += S[j * head_v_dim + i] * q_h[j];
++        // Row-wise, two passes over the state instead of four, no
++        // column-strided reductions and no per-head allocation. With
++        // S' = g*S + k delta^T (the updated state):
++        //   sk    = (g*S)^T k,   delta = (v - sk) * beta
++        //   o     = S'^T q * scale = ((g*S)^T q + delta * (k . q)) * scale
++        // Every inner loop runs along a contiguous state row, so it
++        // vectorizes (AltiVec on G4/G5) without reassociating any sum: each
++        // sk[i]/sq[i] still accumulates over j in the original order.
++        const int n = head_v_dim;
++        alignas(16) float sk[512];
++        alignas(16) float sq[512];
++        alignas(16) float delta[512];
++        for (int i = 0; i < n; ++i) {
++            sk[i] = 0.0f;
++            sq[i] = 0.0f;
++        }
++        float kq = 0.0f;
++        for (int j = 0; j < n; ++j) {
++            float* row = S + (size_t)j * n;
++            const float kj = k_h[j], qj = q_h[j];
++            kq += kj * qj;
++            for (int i = 0; i < n; ++i) {
++                const float sji = row[i] * g;
++                row[i] = sji;
++                sk[i] += sji * kj;
++                sq[i] += sji * qj;
+             }
+-            o[i] = sum * scale;
++        }
++        for (int i = 0; i < n; ++i) {
++            delta[i] = (v_h[i] - sk[i]) * b;
++            o[i] = (sq[i] + delta[i] * kq) * scale;
++        }
++        for (int j = 0; j < n; ++j) {
++            float* row = S + (size_t)j * n;
++            const float kj = k_h[j];
++            for (int i = 0; i < n; ++i)
++                row[i] += kj * delta[i];
+         }
+         });
+ }
+diff --git a/src/inference/layers/qwen35_rope.cpp b/src/inference/layers/qwen35_rope.cpp
+index 1202ee4..eeb0796 100644
+--- a/src/inference/layers/qwen35_rope.cpp
++++ b/src/inference/layers/qwen35_rope.cpp
+@@ -2,6 +2,7 @@
+ #include "forge/inference/layers/qwen35_rope.h"
+ 
+ #include <cmath>
++#include <vector>
+ 
+ namespace forge {
+ 
+@@ -21,52 +22,37 @@ void Qwen35Rope::apply_cpu(const float* q_data, const float* k_data, float* q_ou
+     int q_stride = num_heads * head_dim;
+     int k_stride = num_kv_heads * head_dim;
+ 
++    // Angles depend only on (position, dimension): compute cos/sin once per
++    // position for all heads (was num_heads + num_kv_heads times). Same
++    // expressions, so the results are unchanged.
++    std::vector<float> inv_freq(half_rot);
++    for (int d = 0; d < half_rot; ++d)
++        inv_freq[d] = std::pow(theta_scale, 2.0f * d / n_rot);
++
+     cpu::parallel_for(seq_len, [&](int s) {
+         int64_t pos = start_pos + s;
+-
+-        for (int h = 0; h < num_heads; ++h) {
+-            const float* q_src = q_data + s * q_stride + h * head_dim;
+-            float* q_dst = q_out + s * q_stride + h * head_dim;
+-
+-            for (int d = 0; d < half_rot; ++d) {
+-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                float x0 = q_src[d];
+-                float x1 = q_src[d + half_rot];
+-
+-                q_dst[d] = x0 * cos_a - x1 * sin_a;
+-                q_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
+-            }
+-
+-            for (int d = n_rot; d < head_dim; ++d) {
+-                q_dst[d] = q_src[d];
+-            }
++        std::vector<float> cs(2 * (size_t)half_rot);
++        float* c = cs.data();
++        float* sn = cs.data() + half_rot;
++        for (int d = 0; d < half_rot; ++d) {
++            float angle = pos * inv_freq[d];
++            c[d] = std::cos(angle);
++            sn[d] = std::sin(angle);
+         }
+-
+-        for (int h = 0; h < num_kv_heads; ++h) {
+-            const float* k_src = k_data + s * k_stride + h * head_dim;
+-            float* k_dst = k_out + s * k_stride + h * head_dim;
+-
++        auto rotate = [&](const float* src, float* dst) {
+             for (int d = 0; d < half_rot; ++d) {
+-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                float x0 = k_src[d];
+-                float x1 = k_src[d + half_rot];
+-
+-                k_dst[d] = x0 * cos_a - x1 * sin_a;
+-                k_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
+-            }
+-
+-            for (int d = n_rot; d < head_dim; ++d) {
+-                k_dst[d] = k_src[d];
++                float x0 = src[d];
++                float x1 = src[d + half_rot];
++                dst[d] = x0 * c[d] - x1 * sn[d];
++                dst[d + half_rot] = x0 * sn[d] + x1 * c[d];
+             }
+-        }
++            for (int d = n_rot; d < head_dim; ++d)
++                dst[d] = src[d];
++        };
++        for (int h = 0; h < num_heads; ++h)
++            rotate(q_data + s * q_stride + h * head_dim, q_out + s * q_stride + h * head_dim);
++        for (int h = 0; h < num_kv_heads; ++h)
++            rotate(k_data + s * k_stride + h * head_dim, k_out + s * k_stride + h * head_dim);
+         });
+ }
+ 
+diff --git a/src/inference/layers/rope_executor.cpp b/src/inference/layers/rope_executor.cpp
+index 7a5ad4d..9c9bb82 100644
+--- a/src/inference/layers/rope_executor.cpp
++++ b/src/inference/layers/rope_executor.cpp
+@@ -2,6 +2,7 @@
+ #include "forge/inference/layers/rope_executor.h"
+ 
+ #include <cmath>
++#include <vector>
+ 
+ #include "forge/cuda_kernels.h"
+ 
+@@ -12,124 +13,94 @@ namespace forge {
+ // CPU RoPE helpers (行为与 GenericEngine 内原 file-local 版本一致)
+ // ============================================================================
+ 
+-static void apply_rope_standard_cpu(const float* q_data, const float* k_data, float* q_out,
+-                                    float* k_out, int seq_len, int num_heads, int num_kv_heads,
+-                                    int head_dim, int64_t start_pos, float theta) {
+-    int half_dim = head_dim / 2;
+-    int q_stride = num_heads * head_dim;
+-    int k_stride = num_kv_heads * head_dim;
+-    for (int s = 0; s < seq_len; ++s) {
+-        for (int h = 0; h < num_heads; ++h) {
+-            for (int d = 0; d < half_dim; ++d) {
+-                float freq = 1.0f / std::pow(theta, 2.0f * d / head_dim);
+-                float angle = (start_pos + s) * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                int q_idx0 = s * q_stride + h * head_dim + d;
+-                int q_idx1 = q_idx0 + half_dim;
+-
+-                q_out[q_idx0] = q_data[q_idx0] * cos_a - q_data[q_idx1] * sin_a;
+-                q_out[q_idx1] = q_data[q_idx0] * sin_a + q_data[q_idx1] * cos_a;
++// The angles depend only on (position, dimension), never on the head, so
++// cos/sin are computed once per position and shared by every q and k head
++// (previously pow/cos/sin ran num_heads * head_dim / 2 times per token). The
++// expressions are unchanged, so the results are bit-identical. The rotation
++// loops run along contiguous dimensions and vectorize.
++static void rope_angles(int64_t pos, int half, const float* inv_freq, float* c, float* sn) {
++    for (int d = 0; d < half; ++d) {
++        const float angle = pos * inv_freq[d];
++        c[d] = std::cos(angle);
++        sn[d] = std::sin(angle);
++    }
++}
+ 
+-                if (h < num_kv_heads) {
+-                    int k_idx0 = s * k_stride + h * head_dim + d;
+-                    int k_idx1 = k_idx0 + half_dim;
++// dst[d], dst[d + half] = rotate(src[d], src[d + half]) for d < half; dims in
++// [2 * half, head_dim) are copied when copy_tail is set.
++static inline void rope_rotate_head(const float* src, float* dst, int half, int head_dim,
++                                    const float* c, const float* sn, bool copy_tail) {
++    for (int d = 0; d < half; ++d) {
++        const float x0 = src[d];
++        const float x1 = src[d + half];
++        dst[d] = x0 * c[d] - x1 * sn[d];
++        dst[d + half] = x0 * sn[d] + x1 * c[d];
++    }
++    if (copy_tail)
++        for (int d = 2 * half; d < head_dim; ++d)
++            dst[d] = src[d];
++}
+ 
+-                    k_out[k_idx0] = k_data[k_idx0] * cos_a - k_data[k_idx1] * sin_a;
+-                    k_out[k_idx1] = k_data[k_idx0] * sin_a + k_data[k_idx1] * cos_a;
+-                }
+-            }
++// Rotate-half RoPE over seq_len positions with per-dimension inverse
++// frequencies; k heads are rotated for h < min(num_heads, num_kv_heads) as
++// before.
++static void apply_rope_halves_cpu(const float* q_data, const float* k_data, float* q_out,
++                                  float* k_out, int seq_len, int num_heads, int num_kv_heads,
++                                  int head_dim, int half, int64_t start_pos,
++                                  const std::vector<float>& inv_freq, bool copy_tail,
++                                  bool all_kv_heads) {
++    const int q_stride = num_heads * head_dim;
++    const int k_stride = num_kv_heads * head_dim;
++    const int k_heads = all_kv_heads ? num_kv_heads
++                                     : (num_kv_heads < num_heads ? num_kv_heads : num_heads);
++    auto one = [&](int s) {
++        std::vector<float> cs(2 * (size_t)half);
++        float* c = cs.data();
++        float* sn = cs.data() + half;
++        rope_angles(start_pos + s, half, inv_freq.data(), c, sn);
++        for (int h = 0; h < num_heads; ++h) {
++            const size_t o = (size_t)s * q_stride + (size_t)h * head_dim;
++            rope_rotate_head(q_data + o, q_out + o, half, head_dim, c, sn, copy_tail);
+         }
+-    }
++        for (int h = 0; h < k_heads; ++h) {
++            const size_t o = (size_t)s * k_stride + (size_t)h * head_dim;
++            rope_rotate_head(k_data + o, k_out + o, half, head_dim, c, sn, copy_tail);
++        }
++    };
++    if (seq_len > 1)
++        cpu::parallel_for(seq_len, one);
++    else
++        one(0);
++}
++
++static void apply_rope_standard_cpu(const float* q_data, const float* k_data, float* q_out,
++                                    float* k_out, int seq_len, int num_heads, int num_kv_heads,
++                                    int head_dim, int64_t start_pos, float theta) {
++    const int half_dim = head_dim / 2;
++    std::vector<float> inv_freq(half_dim);
++    for (int d = 0; d < half_dim; ++d)
++        inv_freq[d] = 1.0f / std::pow(theta, 2.0f * d / head_dim);
++    apply_rope_halves_cpu(q_data, k_data, q_out, k_out, seq_len, num_heads, num_kv_heads,
++                          head_dim, half_dim, start_pos, inv_freq, false, false);
+ }
+ 
+ static void apply_rope_neox_cpu(const float* q_data, const float* k_data, float* q_out,
+                                 float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                                 int head_dim, int64_t start_pos, float theta) {
+-    int half_dim = head_dim / 2;
+-    int q_stride = num_heads * head_dim;
+-    int k_stride = num_kv_heads * head_dim;
+-    for (int s = 0; s < seq_len; ++s) {
+-        int64_t pos = start_pos + s;
+-        for (int h = 0; h < num_heads; ++h) {
+-            for (int d = 0; d < half_dim; ++d) {
+-                float freq = 1.0f / std::pow(theta, 2.0f * d / head_dim);
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                int q_idx0 = s * q_stride + h * head_dim + d;
+-                int q_idx1 = q_idx0 + half_dim;
+-
+-                q_out[q_idx0] = q_data[q_idx0] * cos_a - q_data[q_idx1] * sin_a;
+-                q_out[q_idx1] = q_data[q_idx0] * sin_a + q_data[q_idx1] * cos_a;
+-
+-                if (h < num_kv_heads) {
+-                    int k_idx0 = s * k_stride + h * head_dim + d;
+-                    int k_idx1 = k_idx0 + half_dim;
+-
+-                    k_out[k_idx0] = k_data[k_idx0] * cos_a - k_data[k_idx1] * sin_a;
+-                    k_out[k_idx1] = k_data[k_idx0] * sin_a + k_data[k_idx1] * cos_a;
+-                }
+-            }
+-        }
+-    }
++    apply_rope_standard_cpu(q_data, k_data, q_out, k_out, seq_len, num_heads, num_kv_heads,
++                            head_dim, start_pos, theta);
+ }
+ 
+ static void apply_rope_mrope_cpu(const float* q_data, const float* k_data, float* q_out,
+                                  float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                                  int head_dim, int n_rot, int64_t start_pos, float theta) {
+-    int half_rot = n_rot / 2;
+-    float theta_scale = 1.0f / theta;
+-    int q_stride = num_heads * head_dim;
+-    int k_stride = num_kv_heads * head_dim;
+-
+-    cpu::parallel_for(seq_len, [&](int s) {
+-        int64_t pos = start_pos + s;
+-
+-        for (int h = 0; h < num_heads; ++h) {
+-            const float* q_src = q_data + s * q_stride + h * head_dim;
+-            float* q_dst = q_out + s * q_stride + h * head_dim;
+-
+-            for (int d = 0; d < half_rot; ++d) {
+-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                float x0 = q_src[d];
+-                float x1 = q_src[d + half_rot];
+-
+-                q_dst[d] = x0 * cos_a - x1 * sin_a;
+-                q_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
+-            }
+-            for (int d = n_rot; d < head_dim; ++d) {
+-                q_dst[d] = q_src[d];
+-            }
+-        }
+-
+-        for (int h = 0; h < num_kv_heads; ++h) {
+-            const float* k_src = k_data + s * k_stride + h * head_dim;
+-            float* k_dst = k_out + s * k_stride + h * head_dim;
+-
+-            for (int d = 0; d < half_rot; ++d) {
+-                float freq = std::pow(theta_scale, 2.0f * d / n_rot);
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                float x0 = k_src[d];
+-                float x1 = k_src[d + half_rot];
+-
+-                k_dst[d] = x0 * cos_a - x1 * sin_a;
+-                k_dst[d + half_rot] = x0 * sin_a + x1 * cos_a;
+-            }
+-            for (int d = n_rot; d < head_dim; ++d) {
+-                k_dst[d] = k_src[d];
+-            }
+-        }
+-        });
++    const int half_rot = n_rot / 2;
++    const float theta_scale = 1.0f / theta;
++    std::vector<float> inv_freq(half_rot);
++    for (int d = 0; d < half_rot; ++d)
++        inv_freq[d] = std::pow(theta_scale, 2.0f * d / n_rot);
++    apply_rope_halves_cpu(q_data, k_data, q_out, k_out, seq_len, num_heads, num_kv_heads,
++                          head_dim, half_rot, start_pos, inv_freq, true, true);
+ }
+ 
+ // Proportional RoPE: same as NeoX but with per-dimension frequency scaling factors.
+@@ -137,35 +108,14 @@ static void apply_rope_proportional_cpu(const float* q_data, const float* k_data
+                                         float* k_out, int seq_len, int num_heads, int num_kv_heads,
+                                         int head_dim, int64_t start_pos, float theta,
+                                         const float* freq_factors) {
+-    int half_dim = head_dim / 2;
+-    int q_stride = num_heads * head_dim;
+-    int k_stride = num_kv_heads * head_dim;
+-    for (int s = 0; s < seq_len; ++s) {
+-        int64_t pos = start_pos + s;
+-        for (int h = 0; h < num_heads; ++h) {
+-            for (int d = 0; d < half_dim; ++d) {
+-                float base_freq = 1.0f / std::pow(theta, 2.0f * d / head_dim);
+-                float freq = freq_factors ? base_freq / freq_factors[d] : base_freq;
+-                float angle = pos * freq;
+-                float cos_a = std::cos(angle);
+-                float sin_a = std::sin(angle);
+-
+-                int q_idx0 = s * q_stride + h * head_dim + d;
+-                int q_idx1 = q_idx0 + half_dim;
+-
+-                q_out[q_idx0] = q_data[q_idx0] * cos_a - q_data[q_idx1] * sin_a;
+-                q_out[q_idx1] = q_data[q_idx0] * sin_a + q_data[q_idx1] * cos_a;
+-
+-                if (h < num_kv_heads) {
+-                    int k_idx0 = s * k_stride + h * head_dim + d;
+-                    int k_idx1 = k_idx0 + half_dim;
+-
+-                    k_out[k_idx0] = k_data[k_idx0] * cos_a - k_data[k_idx1] * sin_a;
+-                    k_out[k_idx1] = k_data[k_idx0] * sin_a + k_data[k_idx1] * cos_a;
+-                }
+-            }
+-        }
++    const int half_dim = head_dim / 2;
++    std::vector<float> inv_freq(half_dim);
++    for (int d = 0; d < half_dim; ++d) {
++        const float base_freq = 1.0f / std::pow(theta, 2.0f * d / head_dim);
++        inv_freq[d] = freq_factors ? base_freq / freq_factors[d] : base_freq;
+     }
++    apply_rope_halves_cpu(q_data, k_data, q_out, k_out, seq_len, num_heads, num_kv_heads,
++                          head_dim, half_dim, start_pos, inv_freq, false, false);
+ }
+ 
+ const float* RopeExecutor::freq_factors_cpu() {
+-- 
+2.43.0
+
