@@ -1,0 +1,670 @@
+diff --git src/multimedia/CMakeLists.txt src/multimedia/CMakeLists.txt
+index 35783e4..1863643 100644
+--- src/multimedia/CMakeLists.txt
++++ src/multimedia/CMakeLists.txt
+@@ -405,14 +405,20 @@ qt_internal_extend_target(Multimedia CONDITION APPLE
+         coreaudio/qcoreaudioutils.cpp coreaudio/qcoreaudioutils_p.h
+         coreaudio/qcoreaudiodevices.mm coreaudio/qcoreaudiodevices_p.h
+         darwin/qapple_utils_p.h
+-        darwin/qavfhelpers.mm darwin/qavfhelpers_p.h
+     LIBRARIES
+         ${FWCoreAudio}
+         ${FWAudioToolbox}
++        ${FWAudioUnit}
++)
++
++qt_internal_extend_target(Multimedia CONDITION APPLE AND (QT_FEATURE_avfoundation OR QT_FEATURE_videotoolbox)
++    SOURCES
++        darwin/qavfhelpers.mm darwin/qavfhelpers_p.h
++    LIBRARIES
+         ${FWCoreVideo}
+ )
+ 
+-qt_internal_extend_target(Multimedia CONDITION MACOS OR IOS
++qt_internal_extend_target(Multimedia CONDITION (MACOS OR IOS) AND QT_FEATURE_avfoundation
+     SOURCES
+         darwin/qdarwinintegrationfactory_p.h darwin/qdarwinintegrationfactory.mm
+         darwin/qavfcameradebug_p.h
+@@ -429,6 +435,13 @@ qt_internal_extend_target(Multimedia CONDITION MACOS
+         coreaudio/qmacosaudiodatautils_p.h coreaudio/qmacosaudiodatautils.cpp
+ )
+ 
++if(MACOS AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++    # No Objective-C in these on macOS, and GCC's Objective-C++ cannot parse QFuture's templates
++    set_source_files_properties(
++        coreaudio/qcoreaaudiosink.mm coreaudio/qcoreaaudiosource.mm coreaudio/qcoreaudiodevices.mm
++        PROPERTIES LANGUAGE CXX)
++endif()
++
+ qt_internal_extend_target(Multimedia CONDITION IOS OR TVOS OR VISIONOS
+     SOURCES
+         coreaudio/qavaudiosessionmanager.mm coreaudio/qavaudiosessionmanager_p.h
+diff --git src/multimedia/audio/qwavedecoder.h src/multimedia/audio/qwavedecoder.h
+index 28dd3fb..7e66e4b 100644
+--- src/multimedia/audio/qwavedecoder.h
++++ src/multimedia/audio/qwavedecoder.h
+@@ -98,7 +98,7 @@ private:
+     bool m_byteSwap = false; // true when WAV endian != host endian
+ 
+ #  if QT_POINTER_SIZE == 4
+-    Q_DECL_UNUSED_MEMBER char m_abiPadding[8];
++    Q_DECL_UNUSED_MEMBER char m_abiPadding[sizeof(bool) == 1 ? 8 : 12];
+ #  endif
+ };
+ 
+diff --git src/multimedia/coreaudio/qcoreaudiodevices.mm src/multimedia/coreaudio/qcoreaudiodevices.mm
+index 3c8ba83..bf64140 100644
+--- src/multimedia/coreaudio/qcoreaudiodevices.mm
++++ src/multimedia/coreaudio/qcoreaudiodevices.mm
+@@ -19,7 +19,7 @@
+ #  include <QtMultimedia/private/qmacosaudiodatautils_p.h>
+ #endif
+ 
+-#ifdef Q_OS_MACOS
++#if defined(Q_OS_MACOS) && !defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
+ #  include <Block.h>
+ #endif
+ 
+@@ -148,6 +148,7 @@ static constexpr AudioObjectPropertyAddress listenerAddresses[] = {
+ 
+ #endif
+ 
++#if !defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
+ namespace {
+ 
+ template <typename Block>
+@@ -172,13 +173,76 @@ auto makeOwningBlock(Block block)
+ }
+ 
+ } // namespace
++#endif
++
++#if defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
++namespace {
++struct DevicesListenerContext
++{
++    QCoreAudioDevices *owner;
++    std::shared_ptr<bool> destroyed;
++};
++} // namespace
++
++OSStatus QCoreAudioDevices::deviceListenerProc(AudioObjectID, UInt32 numberOfProps,
++                                               const AudioObjectPropertyAddress *props,
++                                               void *clientData)
++{
++    auto *context = static_cast<DevicesListenerContext *>(clientData);
++    bool updateInputs = false;
++    bool updateOutputs = false;
++    for (UInt32 i = 0; i < numberOfProps; ++i) {
++        qCDebug(qLcDarwinMediaDevices)
++                << "audioDeviceChangeListener: address: " << props[i].mSelector
++                << props[i].mScope << props[i].mElement;
++        switch (props[i].mSelector) {
++        case kAudioHardwarePropertyDefaultInputDevice:
++            updateInputs = true;
++            break;
++        case kAudioHardwarePropertyDefaultOutputDevice:
++            updateOutputs = true;
++            break;
++        default:
++            updateInputs = true;
++            updateOutputs = true;
++            break;
++        }
++    }
++
++    QCoreAudioDevices *owner = context->owner;
++    std::shared_ptr<bool> destroyed = context->destroyed;
++    QMetaObject::invokeMethod(qApp, [owner, destroyed, updateInputs, updateOutputs] {
++        if (*destroyed)
++            return;
++        if (updateInputs)
++            owner->updateAudioInputsCache();
++        if (updateOutputs)
++            owner->updateAudioOutputsCache();
++    }, Qt::QueuedConnection);
++    return noErr;
++}
++#endif
+ 
+ QCoreAudioDevices::QCoreAudioDevices()
+ {
+     if (!QThread::isMainThread())
+         moveToThread(qApp->thread());
+ 
+-#ifdef Q_OS_MACOS
++#if defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
++    m_listenerContext = new DevicesListenerContext{ this, m_destroyed };
++    for (const auto &address : listenerAddresses) {
++        const auto err = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &address,
++                                                        &QCoreAudioDevices::deviceListenerProc,
++                                                        m_listenerContext);
++        if (err)
++            qWarning() << "Fail to add listener. mSelector:" << address.mSelector
++                       << "mScope:" << address.mScope << "mElement:" << address.mElement
++                       << "err:" << err;
++    }
++
++    updateAudioInputsCache();
++    updateAudioOutputsCache();
++#elif defined(Q_OS_MACOS)
+     m_listenerQueue.reset(
+             dispatch_queue_create("QtAudioDevicesListener", /*dispatch_queue_attr=*/nullptr));
+     dispatch_set_target_queue(m_listenerQueue.get(), dispatch_get_main_queue());
+@@ -240,7 +304,17 @@ QCoreAudioDevices::QCoreAudioDevices()
+ 
+ QCoreAudioDevices::~QCoreAudioDevices()
+ {
+-#ifdef Q_OS_MACOS
++#if defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
++    *m_destroyed = true;
++    for (const auto &address : listenerAddresses)
++        AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &address,
++                                          &QCoreAudioDevices::deviceListenerProc,
++                                          m_listenerContext);
++    auto *context = static_cast<DevicesListenerContext *>(m_listenerContext);
++    // a HAL notification may still be in flight: free the context on a later loop iteration
++    if (qApp)
++        QMetaObject::invokeMethod(qApp, [context] { delete context; }, Qt::QueuedConnection);
++#elif defined(Q_OS_MACOS)
+     *m_destroyed = true;
+     for (const auto &address : listenerAddresses) {
+         Q_ASSERT(m_deviceListenerBlock);
+@@ -284,6 +358,80 @@ static constexpr AudioObjectPropertyAddress propertyAddressDeviceIsAlive = {
+     kAudioObjectPropertyElementMain,
+ };
+ 
++#if defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
++struct DisconnectListenerContext
++{
++    std::shared_ptr<QPromise<void>> disconnected;
++    std::shared_ptr<QPromise<void>> removeListener;
++};
++
++static OSStatus deviceIsAliveListenerProc(AudioObjectID, UInt32 numberOfProps,
++                                          const AudioObjectPropertyAddress *props,
++                                          void *clientData)
++{
++    // Called on HAL thread
++    auto *context = static_cast<DisconnectListenerContext *>(clientData);
++    for (UInt32 i = 0; i < numberOfProps; ++i) {
++        if (props[i].mSelector == kAudioDevicePropertyDeviceIsAlive) {
++            context->disconnected->start();
++            context->disconnected->finish();
++            context->removeListener->start();
++            context->removeListener->finish();
++            break;
++        }
++    }
++    return noErr;
++}
++
++static void removeDisconnectListener(AudioObjectID id, DisconnectListenerContext *context)
++{
++    UInt32 isAlive = 0;
++    UInt32 size = sizeof(isAlive);
++    OSStatus status = AudioObjectGetPropertyData(id, &propertyAddressDeviceIsAlive, 0, nullptr,
++                                                 &size, &isAlive);
++    if (status == noErr && isAlive)
++        AudioObjectRemovePropertyListener(id, &propertyAddressDeviceIsAlive,
++                                          deviceIsAliveListenerProc, context);
++}
++
++DeviceDisconnectMonitor::~DeviceDisconnectMonitor()
++{
++    if (m_state)
++        removeDisconnectListener(m_state->id, m_state->context.get());
++}
++
++std::optional<QFuture<void>> DeviceDisconnectMonitor::setDisconnectListener(AudioObjectID id)
++{
++    if (m_state) {
++        removeDisconnectListener(m_state->id, m_state->context.get());
++        m_state = std::nullopt;
++    }
++
++    auto context = std::make_shared<DisconnectListenerContext>();
++    context->disconnected = std::make_shared<QPromise<void>>();
++    context->removeListener = std::make_shared<QPromise<void>>();
++
++    OSStatus status = AudioObjectAddPropertyListener(id, &propertyAddressDeviceIsAlive,
++                                                     deviceIsAliveListenerProc, context.get());
++    if (status != noErr) {
++        qWarning() << "QAudioOutput: Failed to add property listener";
++        return std::nullopt;
++    }
++
++    context->removeListener->future().then(this, [this, id, context] {
++        if (m_state && m_state->context == context) {
++            removeDisconnectListener(id, context.get());
++            m_state = std::nullopt;
++        }
++    });
++
++    QFuture<void> disconnected = context->disconnected->future();
++    m_state = State{ id, std::move(context) };
++    return disconnected;
++}
++
++#else
++
+ static void removeListenerBlock(AudioObjectID id, AudioObjectPropertyListenerBlock listenerBlock)
+ {
+     UInt32 isAlive = 0;
+@@ -353,6 +501,8 @@ std::optional<QFuture<void>> DeviceDisconnectMonitor::setDisconnectListener(Audi
+     return disconnectedPromise->future();
+ }
+ 
++#endif // QT_COREAUDIO_NO_LISTENER_BLOCKS
++
+ #endif
+ 
+ } // namespace QCoreAudioUtils
+diff --git src/multimedia/coreaudio/qcoreaudiodevices_p.h src/multimedia/coreaudio/qcoreaudiodevices_p.h
+index 8903779..c653fb0 100644
+--- src/multimedia/coreaudio/qcoreaudiodevices_p.h
++++ src/multimedia/coreaudio/qcoreaudiodevices_p.h
+@@ -23,6 +23,9 @@
+ #  include <dispatch/dispatch.h>
+ #  include <memory>
+ #  include <optional>
++#  if MAC_OS_X_VERSION_MAX_ALLOWED < 1070
++#    define QT_COREAUDIO_NO_LISTENER_BLOCKS
++#  endif
+ #endif
+ 
+ QT_BEGIN_NAMESPACE
+@@ -47,7 +50,12 @@ public:
+ private:
+     QList<QAudioDevice> findAudioInputs() const override;
+     QList<QAudioDevice> findAudioOutputs() const override;
+-#ifdef Q_OS_MACOS
++#if defined(QT_COREAUDIO_NO_LISTENER_BLOCKS)
++    static OSStatus deviceListenerProc(AudioObjectID, UInt32, const AudioObjectPropertyAddress *,
++                                       void *);
++    void *m_listenerContext = nullptr;
++    std::shared_ptr<bool> m_destroyed = std::make_shared<bool>(false);
++#elif defined(Q_OS_MACOS)
+     struct DispatchQueueDeleter
+     {
+         void operator()(dispatch_queue_t queue) const
+@@ -68,6 +76,10 @@ private:
+ namespace QCoreAudioUtils {
+ 
+ #ifdef Q_OS_MACOS
++#ifdef QT_COREAUDIO_NO_LISTENER_BLOCKS
++struct DisconnectListenerContext;
++#endif
++
+ class DeviceDisconnectMonitor final : public QObject
+ {
+ public:
+@@ -78,7 +90,11 @@ private:
+     struct State
+     {
+         AudioObjectID id;
++#ifdef QT_COREAUDIO_NO_LISTENER_BLOCKS
++        std::shared_ptr<DisconnectListenerContext> context;
++#else
+         std::shared_ptr<AudioObjectPropertyListenerBlock> block;
++#endif
+     };
+ 
+     std::optional<State> m_state;
+diff --git src/multimedia/coreaudio/qcoreaudioutils.cpp src/multimedia/coreaudio/qcoreaudioutils.cpp
+index 953e906..e3e3793 100644
+--- src/multimedia/coreaudio/qcoreaudioutils.cpp
++++ src/multimedia/coreaudio/qcoreaudioutils.cpp
+@@ -379,7 +379,7 @@ std::optional<int> audioObjectGetSamplingRate(AudioObjectID id)
+     };
+ 
+     Float64 rate;
+-    uint32_t size = sizeof(Float64);
++    UInt32 size = sizeof(Float64);
+     OSStatus status = AudioObjectGetPropertyData(id, &sampleRateAddress, 0, nullptr, &size, &rate);
+ 
+     if (status != noErr) {
+diff --git src/multimedia/coreaudio/qcoreaudioutils_p.h src/multimedia/coreaudio/qcoreaudioutils_p.h
+index 6c10c1e..ddd84fd 100644
+--- src/multimedia/coreaudio/qcoreaudioutils_p.h
++++ src/multimedia/coreaudio/qcoreaudioutils_p.h
+@@ -24,9 +24,25 @@
+ #include <QtMultimedia/qaudioformat.h>
+ #include <QtMultimedia/qaudiodevice.h>
+ 
+-#include <CoreAudioTypes/CoreAudioTypes.h>
++#if __has_include(<CoreAudioTypes/CoreAudioTypes.h>)
++#  include <CoreAudioTypes/CoreAudioTypes.h>
++#else
++#  include <CoreAudio/CoreAudioTypes.h>
++#endif
+ #ifdef Q_OS_MACOS
+-#  include <CoreAudio/AudioHardwareBase.h>
++#  if __has_include(<CoreAudio/AudioHardwareBase.h>)
++#    include <CoreAudio/AudioHardwareBase.h>
++#  else
++#    include <CoreAudio/AudioHardware.h>
++#  endif
++#  if !defined(MAC_OS_VERSION_12_0)
++#    define kAudioObjectPropertyElementMain kAudioObjectPropertyElementMaster
++#  endif
++#  if MAC_OS_X_VERSION_MAX_ALLOWED < 101500
++#    define kAudioChannelLabel_LeftTopMiddle AudioChannelLabel(49)
++#    define kAudioChannelLabel_CenterTopMiddle kAudioChannelLabel_TopCenterSurround
++#    define kAudioChannelLabel_RightTopMiddle AudioChannelLabel(51)
++#  endif
+ #endif
+ 
+ QT_BEGIN_NAMESPACE
+diff --git src/multimedia/coreaudio/qmacosaudiodatautils.cpp src/multimedia/coreaudio/qmacosaudiodatautils.cpp
+index 7004a31..a16bf70 100644
+--- src/multimedia/coreaudio/qmacosaudiodatautils.cpp
++++ src/multimedia/coreaudio/qmacosaudiodatautils.cpp
+@@ -17,19 +17,29 @@ QStringView audioPropertySelectorToString(AudioObjectPropertySelector selector)
+ {
+     switch (selector) {
+         // AudioObject properties
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyBaseClass          );
++#endif
+         ENUM_CASE(kAudioObjectPropertyClass              );
+         ENUM_CASE(kAudioObjectPropertyOwner              );
+         ENUM_CASE(kAudioObjectPropertyName               );
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyModelName          );
++#endif
+         ENUM_CASE(kAudioObjectPropertyManufacturer       );
+         ENUM_CASE(kAudioObjectPropertyElementName        );
+         ENUM_CASE(kAudioObjectPropertyElementCategoryName);
+         ENUM_CASE(kAudioObjectPropertyElementNumberName  );
+         ENUM_CASE(kAudioObjectPropertyOwnedObjects       );
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyIdentify           );
++#endif
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertySerialNumber       );
++#endif
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyFirmwareVersion    );
++#endif
+         ENUM_CASE(kAudioObjectPropertySelectorWildcard   );
+ 
+                // AudioDevice properties
+@@ -45,7 +55,9 @@ QStringView audioPropertySelectorToString(AudioObjectPropertySelector selector)
+         ENUM_CASE(kAudioDevicePropertyDeviceCanBeDefaultSystemDevice);
+         ENUM_CASE(kAudioDevicePropertyLatency                       );
+         ENUM_CASE(kAudioDevicePropertyStreams                       );
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyControlList                   );
++#endif
+         ENUM_CASE(kAudioDevicePropertySafetyOffset                  );
+         ENUM_CASE(kAudioDevicePropertyNominalSampleRate             );
+         ENUM_CASE(kAudioDevicePropertyAvailableNominalSampleRates   );
+@@ -55,7 +67,9 @@ QStringView audioPropertySelectorToString(AudioObjectPropertySelector selector)
+         ENUM_CASE(kAudioDevicePropertyPreferredChannelLayout        );
+ 
+                // AudioClockDevice properties
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioClockDevicePropertyDeviceUID                            );
++#endif
+         DUPLICATE_ENUM_CASE(kAudioClockDevicePropertyTransportType              );
+         DUPLICATE_ENUM_CASE(kAudioClockDevicePropertyClockDomain                );
+         DUPLICATE_ENUM_CASE(kAudioClockDevicePropertyDeviceIsAlive              );
+@@ -66,12 +80,20 @@ QStringView audioPropertySelectorToString(AudioObjectPropertySelector selector)
+         DUPLICATE_ENUM_CASE(kAudioClockDevicePropertyAvailableNominalSampleRates);
+ 
+                // AudioEndPointDevice properties
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioEndPointDevicePropertyComposition );
++#endif
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioEndPointDevicePropertyEndPointList);
++#endif
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioEndPointDevicePropertyIsPrivate   );
++#endif
+ 
+                // AudioStream properties
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioStreamPropertyIsActive                );
++#endif
+         ENUM_CASE(kAudioStreamPropertyDirection               );
+         ENUM_CASE(kAudioStreamPropertyTerminalType            );
+         ENUM_CASE(kAudioStreamPropertyStartingChannel         );
+@@ -89,9 +111,15 @@ QStringView audioPropertyScopeToString(AudioObjectPropertyScope scope)
+ {
+     switch (scope) {
+         ENUM_CASE(kAudioObjectPropertyScopeGlobal     );
++#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1080
+         ENUM_CASE(kAudioObjectPropertyScopeInput      );
+         ENUM_CASE(kAudioObjectPropertyScopeOutput     );
+         ENUM_CASE(kAudioObjectPropertyScopePlayThrough);
++#else
++        ENUM_CASE(kAudioDevicePropertyScopeInput      );
++        ENUM_CASE(kAudioDevicePropertyScopeOutput     );
++        ENUM_CASE(kAudioDevicePropertyScopePlayThrough);
++#endif
+         ENUM_CASE(kAudioObjectPropertyScopeWildcard   );
+     default:
+         Q_UNREACHABLE_RETURN(u"");
+diff --git src/multimedia/darwin/qapple_utils_p.h src/multimedia/darwin/qapple_utils_p.h
+index 01a19a0..9bcca45 100644
+--- src/multimedia/darwin/qapple_utils_p.h
++++ src/multimedia/darwin/qapple_utils_p.h
+@@ -23,7 +23,11 @@
+ #include <QtMultimedia/private/qiteratorfacade_p.h>
+ 
+ #ifdef Q_OS_MACOS
+-#  include <CoreAudioTypes/CoreAudioTypes.h>
++#  if __has_include(<CoreAudioTypes/CoreAudioTypes.h>)
++#    include <CoreAudioTypes/CoreAudioTypes.h>
++#  else
++#    include <CoreAudio/CoreAudioTypes.h>
++#  endif
+ #endif
+ 
+ #include <CoreFoundation/CFArray.h>
+diff --git src/multimedia/video/qvideowindow.cpp src/multimedia/video/qvideowindow.cpp
+index 7a656d1..b23872c 100644
+--- src/multimedia/video/qvideowindow.cpp
++++ src/multimedia/video/qvideowindow.cpp
+@@ -16,7 +16,7 @@ QT_BEGIN_NAMESPACE
+ 
+ static QSurface::SurfaceType platformSurfaceType()
+ {
+-#if defined(Q_OS_DARWIN)
++#if defined(Q_OS_DARWIN) && QT_CONFIG(metal)
+     return QSurface::MetalSurface;
+ #elif defined (Q_OS_WIN)
+     return QSurface::Direct3DSurface;
+diff --git src/multimediatestlib/CMakeLists.txt src/multimediatestlib/CMakeLists.txt
+index 35e68ae..98da7bd 100644
+--- src/multimediatestlib/CMakeLists.txt
++++ src/multimediatestlib/CMakeLists.txt
+@@ -48,7 +48,8 @@ qt_internal_extend_target(MultimediaTestLibPrivate CONDITION LINUX
+         udmabuftestutils_p.h udmabuftestutils.cpp
+ )
+ 
+-qt_internal_extend_target(MultimediaTestLibPrivate CONDITION MACOS
++qt_internal_extend_target(MultimediaTestLibPrivate
++    CONDITION MACOS AND NOT CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS "10.9"
+     SOURCES
+         qcoreaudioaggregatedevice_p.h qcoreaudioaggregatedevice.cpp
+     LIBRARIES
+diff --git src/plugins/multimedia/ffmpeg/CMakeLists.txt src/plugins/multimedia/ffmpeg/CMakeLists.txt
+index 5c744f7..04b1264 100644
+--- src/plugins/multimedia/ffmpeg/CMakeLists.txt
++++ src/plugins/multimedia/ffmpeg/CMakeLists.txt
+@@ -132,7 +132,7 @@ if (QT_FEATURE_vaapi)
+ endif()
+ 
+ 
+-qt_internal_extend_target(FFmpegMediaPluginImplPrivate CONDITION APPLE
++qt_internal_extend_target(FFmpegMediaPluginImplPrivate CONDITION APPLE AND QT_FEATURE_avfoundation AND QT_FEATURE_videotoolbox
+     SOURCES
+         darwin/qffmpegdarwinintegrationfactory_p.h
+         darwin/qffmpegdarwinhwframehelpers.mm darwin/qffmpegdarwinhwframehelpers_p.h
+@@ -157,7 +157,7 @@ qt_internal_extend_target(FFmpegMediaPluginImplPrivate CONDITION APPLE
+         ${FWVideoToolbox}
+ )
+ 
+-qt_internal_extend_target(FFmpegMediaPluginImplPrivate CONDITION MACOS
++qt_internal_extend_target(FFmpegMediaPluginImplPrivate CONDITION MACOS AND QT_FEATURE_avfoundation
+     SOURCES
+         darwin/qsckscreencapture.mm darwin/qsckscreencapture_p.h
+         darwin/qsckwindowcapture.mm darwin/qsckwindowcapture_p.h
+diff --git src/plugins/multimedia/ffmpeg/qffmpeg.cpp src/plugins/multimedia/ffmpeg/qffmpeg.cpp
+index 96d01c5..6daee8e 100644
+--- src/plugins/multimedia/ffmpeg/qffmpeg.cpp
++++ src/plugins/multimedia/ffmpeg/qffmpeg.cpp
+@@ -12,7 +12,7 @@ extern "C" {
+ #include <libavutil/samplefmt.h>
+ #include <libavutil/error.h>
+ 
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+ #include <libavutil/hwcontext_videotoolbox.h>
+ #endif
+ }
+@@ -349,7 +349,7 @@ void freeAVIOContext(AVIOContext *&ctx)
+     Q_ASSERT(ctx == nullptr);
+ }
+ 
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+ bool isCVFormatSupported(uint32_t cvFormat)
+ {
+     return av_map_videotoolbox_format_to_pixfmt(cvFormat) != AV_PIX_FMT_NONE;
+diff --git src/plugins/multimedia/ffmpeg/qffmpeg_p.h src/plugins/multimedia/ffmpeg/qffmpeg_p.h
+index ff0d4b1..486b4e3 100644
+--- src/plugins/multimedia/ffmpeg/qffmpeg_p.h
++++ src/plugins/multimedia/ffmpeg/qffmpeg_p.h
+@@ -330,7 +330,7 @@ AVHWDeviceContext *avFrameDeviceContext(const AVFrame *frame);
+ SwsContextUPtr createSwsContext(const QSize &srcSize, AVPixelFormat srcPixFmt, const QSize &dstSize,
+                                 AVPixelFormat dstPixFmt, SwsFlags conversionType = SWS_BICUBIC);
+ 
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+ bool isCVFormatSupported(uint32_t format);
+ 
+ std::string cvFormatToString(uint32_t format);
+diff --git src/plugins/multimedia/ffmpeg/qffmpeghwaccel.cpp src/plugins/multimedia/ffmpeg/qffmpeghwaccel.cpp
+index 8095010..93c58e0 100644
+--- src/plugins/multimedia/ffmpeg/qffmpeghwaccel.cpp
++++ src/plugins/multimedia/ffmpeg/qffmpeghwaccel.cpp
+@@ -53,7 +53,7 @@ static const std::initializer_list<AVHWDeviceType> preferredHardwareAccelerators
+     // AV_HWDEVICE_TYPE_VDPAU
+ #elif defined (Q_OS_WIN)
+     AV_HWDEVICE_TYPE_D3D11VA,
+-#elif defined (Q_OS_DARWIN)
++#elif defined (Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+     AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+ #endif
+ };
+diff --git src/plugins/multimedia/ffmpeg/qffmpegmediaintegration.cpp src/plugins/multimedia/ffmpeg/qffmpegmediaintegration.cpp
+index ab5ab47..588a0d6 100644
+--- src/plugins/multimedia/ffmpeg/qffmpegmediaintegration.cpp
++++ src/plugins/multimedia/ffmpeg/qffmpegmediaintegration.cpp
+@@ -18,7 +18,7 @@
+ #include <QtMultimedia/private/qplatformmediaplugin_p.h>
+ #include <QtMultimedia/qcameradevice.h>
+ 
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(avfoundation)
+ #include <QtFFmpegMediaPluginImpl/private/qffmpegdarwinintegrationfactory_p.h>
+ #include <QtMultimedia/private/qdarwinintegrationfactory_p.h>
+ #endif
+@@ -134,7 +134,7 @@ static QPlatformSurfaceCapture *createScreenCaptureByBackend(const QString& back
+ #elif defined(Q_OS_WINDOWS)
+     if (backend == u"dxgi")
+         return new QFFmpegScreenCaptureDxgi;
+-#elif defined(Q_OS_MACOS)
++#elif defined(Q_OS_MACOS) && QT_CONFIG(avfoundation)
+     if (backend == u"avf")
+         return QFFmpeg::makeQSckScreenCapture().release();
+ #endif
+@@ -156,7 +156,7 @@ static QPlatformSurfaceCapture *createWindowCaptureByBackend(const QString& back
+     if (backend == u"uwp")
+         return new QFFmpegWindowCaptureUwp;
+ #endif
+-#elif defined(Q_OS_MACOS)
++#elif defined(Q_OS_MACOS) && QT_CONFIG(avfoundation)
+     if (backend == u"cg")
+         return QFFmpeg::makeQSckWindowCapture().release();
+ #endif
+@@ -218,7 +218,7 @@ QFFmpegMediaIntegration::createPlayer(QMediaPlayer *player)
+ q23::expected<QPlatformCamera *, QString> QFFmpegMediaIntegration::createCamera(QCamera *camera)
+ {
+     Q_ASSERT(camera);
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(avfoundation)
+     return QFFmpeg::makeQAvfCamera(*camera).release();
+ #elif defined(Q_OS_ANDROID)
+     return new QFFmpeg::QAndroidCamera(camera);
+@@ -261,7 +261,7 @@ QPlatformSurfaceCapture *QFFmpegMediaIntegration::createScreenCapture(QScreenCap
+ 
+ #if defined(Q_OS_WINDOWS)
+     return new QFFmpegScreenCaptureDxgi;
+-#elif defined(Q_OS_MACOS) // TODO: probably use it for iOS as well
++#elif defined(Q_OS_MACOS) && QT_CONFIG(avfoundation) // TODO: probably use it for iOS as well
+     return QFFmpeg::makeQSckScreenCapture().release();
+ #elif defined(Q_OS_ANDROID)
+     return new QAndroidScreenCapture;
+@@ -294,7 +294,7 @@ QPlatformSurfaceCapture *QFFmpegMediaIntegration::createWindowCapture(QWindowCap
+ #  endif
+ 
+     return new QGdiWindowCapture;
+-#elif defined(Q_OS_MACOS)
++#elif defined(Q_OS_MACOS) && QT_CONFIG(avfoundation)
+     return QFFmpeg::makeQSckWindowCapture().release();
+ #else
+     return new QGrabWindowSurfaceCapture(QPlatformSurfaceCapture::WindowSource{});
+@@ -313,7 +313,7 @@ QFFmpegMediaIntegration::createImageCapture(QImageCapture *imageCapture)
+     Q_ASSERT(imageCapture);
+ #if defined(Q_OS_ANDROID)
+     return new QFFmpeg::QAndroidImageCapture(imageCapture);
+-#elif defined(Q_OS_DARWIN)
++#elif defined(Q_OS_DARWIN) && QT_CONFIG(avfoundation)
+     return QFFmpeg::makeQAvfImageCapture(*imageCapture).release();
+ #else
+     return new QFFmpegImageCapture(imageCapture);
+@@ -349,7 +349,7 @@ QPlatformVideoDevices *QFFmpegMediaIntegration::createVideoDevices()
+     return new QFFmpeg::QAndroidVideoDevices(this);
+ #elif QT_CONFIG(linux_v4l)
+     return new QV4L2CameraDevices(this);
+-#elif defined Q_OS_DARWIN
++#elif defined(Q_OS_DARWIN) && QT_CONFIG(avfoundation)
+     return makeQAvfVideoDevices(
+         *this,
+         &QFFmpeg::isCVFormatSupported).release();
+@@ -365,7 +365,7 @@ QPlatformCapturableWindows *QFFmpegMediaIntegration::createCapturableWindows()
+ #if QT_CONFIG(xlib)
+     if (QX11SurfaceCapture::isSupported())
+         return new QX11CapturableWindows;
+-#elif defined Q_OS_MACOS
++#elif defined(Q_OS_MACOS) && QT_CONFIG(avfoundation)
+     return QFFmpeg::makeQSckCapturableWindows().release();
+ #elif defined(Q_OS_WINDOWS)
+     return new QWinCapturableWindows;
+diff --git src/plugins/multimedia/ffmpeg/qffmpegtextureconverter.cpp src/plugins/multimedia/ffmpeg/qffmpegtextureconverter.cpp
+index 0e5b48d..9f0492d 100644
+--- src/plugins/multimedia/ffmpeg/qffmpegtextureconverter.cpp
++++ src/plugins/multimedia/ffmpeg/qffmpegtextureconverter.cpp
+@@ -13,7 +13,7 @@
+ #  include <QtFFmpegMediaPluginImpl/private/qffmpeghwaccel_vaapi_p.h>
+ #endif
+ 
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+ #  include <QtFFmpegMediaPluginImpl/private/qffmpeghwaccel_videotoolbox_p.h>
+ #endif
+ 
+@@ -47,7 +47,7 @@ void applyConverterTypeByPixelFormat(AVPixelFormat fmt, const QRhi &rhi,
+         handler(ConverterTypeIdentity<VAAPITextureConverter>{});
+         break;
+ #endif
+-#ifdef Q_OS_DARWIN
++#if defined(Q_OS_DARWIN) && QT_CONFIG(videotoolbox)
+     case AV_PIX_FMT_VIDEOTOOLBOX:
+         handler(ConverterTypeIdentity<VideoToolBoxTextureConverter>{});
+         break;
