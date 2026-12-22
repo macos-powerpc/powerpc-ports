@@ -1,0 +1,140 @@
+rmcp: 32-bit PowerPC has no 64-bit atomics, so std::sync::atomic::AtomicU64 does not exist there ("Unable to resolve
+`use` target std::sync::atomic::AtomicU64" at src/service.rs:508; hk 2.15.0 with rmcp 3.12.0; rustc on any target
+without 64-bit atomics fails the same way). Upstream fix, unchanged: modelcontextprotocol/rust-sdk PR #1538 "fix:
+support targets without 64-bit atomics" (merged 2026-12-02, first released in rmcp 3.13.0). `AtomicCounter` =
+AtomicU64 under `cfg(target_has_atomic = "64")`, else AtomicU32 (request ids, progress tokens and the worker's control
+generation wrap after 2^32 on such targets); public return types unchanged. The CI hunk of the PR is left out.
+Range: rmcp 3.2.0 (first release whose src/transport/worker.rs holds an AtomicU64) .. 3.12.1 (last one without the
+fix); exact on every release of the range (offsets only, no fuzz). The remaining AtomicU64 uses in src/transport/auth.rs
+and enterprise_tests.rs are test code. 0.6.3..3.1.4 have the service.rs counter only and are not covered (on demand).
+Base: rmcp 3.12.0.
+
+diff -ruN a/src/service.rs b/src/service.rs
+--- a/src/service.rs
++++ b/src/service.rs
+@@ -505,10 +505,14 @@
+     }
+ }
+ 
++#[cfg(not(target_has_atomic = "64"))]
++pub(crate) use std::sync::atomic::AtomicU32 as AtomicCounter;
++#[cfg(target_has_atomic = "64")]
++pub(crate) use std::sync::atomic::AtomicU64 as AtomicCounter;
+ use std::{
+     collections::{HashMap, VecDeque},
+     ops::Deref,
+-    sync::{Arc, atomic::AtomicU64},
++    sync::Arc,
+     time::Duration,
+ };
+ 
+@@ -538,21 +542,20 @@
+ 
+ #[derive(Debug, Default)]
+ pub struct AtomicU32Provider {
+-    id: AtomicU64,
++    id: AtomicCounter,
+ }
+ 
+ impl RequestIdProvider for AtomicU32Provider {
+     fn next_request_id(&self) -> RequestId {
+         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+-        // Safe conversion: we start at 0 and increment by 1, so we won't overflow i64::MAX in practice
+-        RequestId::Number(id as i64)
++        RequestId::Number(id as _)
+     }
+ }
+ 
+ impl ProgressTokenProvider for AtomicU32Provider {
+     fn next_progress_token(&self) -> ProgressToken {
+         let id = self.id.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+-        ProgressToken(NumberOrString::Number(id as i64))
++        ProgressToken(NumberOrString::Number(id as _))
+     }
+ }
+ 
+diff -ruN a/src/transport/worker.rs b/src/transport/worker.rs
+--- a/src/transport/worker.rs
++++ b/src/transport/worker.rs
+@@ -1,10 +1,7 @@
+ use std::{
+     borrow::Cow,
+     collections::HashMap,
+-    sync::{
+-        Arc, Mutex, PoisonError, Weak,
+-        atomic::{AtomicU64, Ordering},
+-    },
++    sync::{Arc, Mutex, PoisonError, Weak, atomic::Ordering},
+     time::Duration,
+ };
+ 
+@@ -14,7 +11,7 @@
+ use super::{IntoTransport, Transport};
+ use crate::{
+     model::{CancelledNotification, JsonRpcMessage, RequestId},
+-    service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
++    service::{AtomicCounter, RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
+ };
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -171,7 +168,7 @@
+     send_service: tokio::sync::mpsc::Sender<WorkerSendRequest<W>>,
+     control_send_service: tokio::sync::mpsc::Sender<WorkerSendRequest<W>>,
+     request_cancellations: RequestCancellations,
+-    control_generation: Arc<AtomicU64>,
++    control_generation: Arc<AtomicCounter>,
+     join_handle: Option<tokio::task::JoinHandle<Result<(), WorkerQuitReason<W::Error>>>>,
+     _drop_guard: tokio_util::sync::DropGuard,
+     ct: CancellationToken,
+@@ -217,7 +214,7 @@
+         let (to_handler_tx, from_transport_rx) =
+             tokio::sync::mpsc::channel::<RxJsonRpcMessage<W::Role>>(config.channel_buffer_capacity);
+         let request_cancellations = RequestCancellations::default();
+-        let control_generation = Arc::new(AtomicU64::new(0));
++        let control_generation = Arc::new(AtomicCounter::new(0));
+         let context = WorkerContext {
+             to_handler_tx,
+             from_handler_rx,
+@@ -297,7 +294,7 @@
+     /// Messages selected by [`Worker::is_control_message`].
+     pub control_from_handler_rx: tokio::sync::mpsc::Receiver<WorkerSendRequest<W>>,
+     pub cancellation_token: CancellationToken,
+-    control_generation: Arc<AtomicU64>,
++    control_generation: Arc<AtomicCounter>,
+ }
+ 
+ impl<W: Worker> WorkerContext<W> {
+@@ -306,10 +303,13 @@
+     /// Workers may use this value to check messages from an earlier connection
+     /// or session. The generic transport does not check it automatically.
+     pub fn control_generation(&self) -> u64 {
+-        self.control_generation.load(Ordering::SeqCst)
++        self.control_generation.load(Ordering::SeqCst) as _
+     }
+ 
+-    /// Advance the local generation, wrapping at [`u64::MAX`], and return its new value.
++    /// Advance the local generation and return its new value.
++    ///
++    /// The generation wraps at [`u64::MAX`] on targets with 64-bit atomics and
++    /// at [`u32::MAX`] on other targets.
+     ///
+     /// Only subsequent calls to [`Transport::send`] capture the new value.
+     /// Advancing does not drain queues, cancel work, or reject older messages;
+@@ -317,7 +317,7 @@
+     pub fn advance_control_generation(&self) -> u64 {
+         self.control_generation
+             .fetch_add(1, Ordering::SeqCst)
+-            .wrapping_add(1)
++            .wrapping_add(1) as _
+     }
+ 
+     pub async fn send_to_handler(
+@@ -347,7 +347,7 @@
+         &mut self,
+         item: TxJsonRpcMessage<W::Role>,
+     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+-        let control_generation = self.control_generation.load(Ordering::SeqCst);
++        let control_generation = self.control_generation.load(Ordering::SeqCst) as _;
+         let mut cancellation_target = None;
+         let registration = if W::supports_request_cancellation() {
+             match &item {
