@@ -1,0 +1,173 @@
+--- a/configure
++++ b/configure
+@@ -370,6 +370,7 @@
+   --disable-v4l2-m2m       disable V4L2 mem2mem code [autodetect]
+   --disable-vaapi          disable Video Acceleration API (mainly Unix/Intel) code [autodetect]
+   --disable-vdpau          disable Nvidia Video Decode and Presentation API for Unix code [autodetect]
++  --enable-videoaccel      enable H.264 via libvideoaccel [no]
+   --disable-videotoolbox   disable VideoToolbox code [autodetect]
+   --disable-vulkan         disable Vulkan code [autodetect]
+   --enable-vulkan-static   statically link to libvulkan [no]
+@@ -2157,6 +2158,7 @@
+
+ HWACCEL_LIBRARY_LIST="
+     $HWACCEL_LIBRARY_NONFREE_LIST
++    videoaccel
+     libmfx
+     libvpl
+     mmal
+@@ -3160,6 +3162,7 @@
+ h263p_encoder_select="h263_encoder"
+ h264_decoder_select="cabac golomb h264chroma h264dsp h264parse h264pred h264qpel h264_sei videodsp"
+ h264_decoder_suggest="error_resilience"
++h264_uvd_decoder_deps="h264_decoder videoaccel"
+ hap_decoder_select="snappy texturedsp"
+ hap_encoder_deps="libsnappy"
+ hap_encoder_select="texturedspenc"
+@@ -7036,6 +7039,7 @@
+ enabled videotoolbox && check_apple_framework VideoToolbox
+
+ check_apple_framework CoreFoundation
++enabled videoaccel && require_pkg_config videoaccel "libvideoaccel >= 1.4.1" libvideoaccel/videoaccel.h iovd_video_decode_into
+ check_apple_framework CoreMedia
+ check_apple_framework CoreVideo
+ check_apple_framework CoreAudio
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -152,6 +152,7 @@
+ extern const FFCodec ff_h263p_decoder;
+ extern const FFCodec ff_h263_v4l2m2m_decoder;
+ extern const FFCodec ff_h264_decoder;
++extern const FFCodec ff_h264_uvd_decoder;
+ extern const FFCodec ff_h264_v4l2m2m_decoder;
+ extern const FFCodec ff_h264_mediacodec_decoder;
+ extern const FFCodec ff_h264_mediacodec_encoder;
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -38,6 +38,10 @@
+ #include "avcodec.h"
+ #include "h264.h"
+ #include "h264dec.h"
++#if CONFIG_H264_UVD_DECODER
++#include "codec_internal.h"
++extern const FFCodec ff_h264_uvd_decoder;
++#endif
+ #include "h264data.h"
+ #include "h264chroma.h"
+ #include "h264_ps.h"
+@@ -797,6 +801,18 @@
+                      CONFIG_H264_VULKAN_HWACCEL)
+     enum AVPixelFormat pix_fmts[HWACCEL_MAX + 2], *fmt = pix_fmts;
+
++#if CONFIG_H264_UVD_DECODER
++    if (h->avctx->codec == &ff_h264_uvd_decoder.p) {
++        const SPS *s = h->ps.sps;
++        if (s->bit_depth_luma != 8 || s->bit_depth_chroma != 8 ||
++            s->chroma_format_idc != 1 || !s->frame_mbs_only_flag || s->transform_bypass)
++            return AV_PIX_FMT_NONE;
++        if (!force_callback && h->avctx->hwaccel)
++            return AV_PIX_FMT_NV12;
++        return ff_get_format(h->avctx, (const enum AVPixelFormat[]){
++            AV_PIX_FMT_NV12, AV_PIX_FMT_NONE });
++    }
++#endif
+     switch (h->ps.sps->bit_depth_luma) {
+     case 9:
+         if (CHROMA444(h)) {
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -1155,3 +1155,7 @@
+     .p.profiles            = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
+     .p.priv_class          = &h264_class,
+ };
++
++#if CONFIG_H264_UVD_DECODER
++#include "h264_uvd.c"
++#endif
+--- /dev/null
++++ b/libavcodec/h264_uvd.c
+@@ -0,0 +1,84 @@
++#include <libvideoaccel/videoaccel.h>
++
++static int uvd_uninit(AVCodecContext *avctx)
++{
++    iovd_video **video = avctx->internal->hwaccel_priv_data;
++    iovd_video_close(*video);
++    *video = NULL;
++    return 0;
++}
++
++static void uvd_flush(AVCodecContext *avctx)
++{
++    iovd_video **video = avctx->internal->hwaccel_priv_data;
++    iovd_video_flush(*video);
++}
++
++static int uvd_start(AVCodecContext *avctx, const AVBufferRef *buf,
++                     const uint8_t *data, uint32_t len)
++{
++    H264Context *h = avctx->priv_data;
++    iovd_video **video = avctx->internal->hwaccel_priv_data;
++    AVFrame *f = h->cur_pic_ptr->f;
++    struct iovd_frame dst = { .format = IOVD_PIX_NV12 };
++    int rc;
++
++    if (avctx->flags2 & AV_CODEC_FLAG2_CHUNKS || f->format != AV_PIX_FMT_NV12)
++        return AVERROR(ENOSYS);
++    for (int i = 0; i < 2; i++) {
++        AVBufferRef *b = av_frame_get_plane_buffer(f, i);
++        if (!b || f->linesize[i] <= 0)
++            return AVERROR_INVALIDDATA;
++        dst.planes[i] = (struct iovd_plane) {
++            f->data[i], f->linesize[i], b->size - (f->data[i] - b->data)
++        };
++    }
++    if (!*video) {
++        rc = iovd_video_open(IOVD_CODEC_H264, avctx->extradata, avctx->extradata_size, video);
++        if (rc)
++            goto fail;
++    }
++    rc = iovd_video_decode_into(*video, data, len, &dst);
++    if (!rc)
++        return 0;
++fail:
++    av_log(avctx, AV_LOG_ERROR, "libvideoaccel: %s\n", iovd_strerror(rc));
++    return AVERROR_EXTERNAL;
++}
++
++/* start_frame receives the complete access unit, including all slices. */
++static int uvd_slice(AVCodecContext *avctx, const uint8_t *data, uint32_t len)
++{
++    return 0;
++}
++
++static int uvd_end(AVCodecContext *avctx)
++{
++    return 0;
++}
++
++static const FFHWAccel uvd_accel = {
++    .p.name = "h264_uvd", .p.type = AVMEDIA_TYPE_VIDEO, .p.id = AV_CODEC_ID_H264,
++    .p.pix_fmt = AV_PIX_FMT_NV12, .priv_data_size = sizeof(iovd_video *),
++    .flush = uvd_flush, .uninit = uvd_uninit, .start_frame = uvd_start,
++    .decode_slice = uvd_slice, .end_frame = uvd_end
++};
++
++const FFCodec ff_h264_uvd_decoder = {
++    .p.name = "h264_uvd", .p.wrapper_name = "uvd",
++    CODEC_LONG_NAME("H.264 via UVD"),
++    .p.type = AVMEDIA_TYPE_VIDEO, .p.id = AV_CODEC_ID_H264,
++    .priv_data_size = sizeof(H264Context),
++    .init = h264_decode_init, .close = h264_decode_end,
++    FF_CODEC_DECODE_CB(h264_decode_frame),
++    .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_HARDWARE,
++    .hw_configs = (const AVCodecHWConfigInternal *const []) {
++        &(const AVCodecHWConfigInternal) {
++            .public = { .pix_fmt = AV_PIX_FMT_NV12, .methods = AV_CODEC_HW_CONFIG_METHOD_INTERNAL },
++            .hwaccel = &uvd_accel
++        }, NULL
++    },
++    .caps_internal = FF_CODEC_CAP_EXPORTS_CROPPING | FF_CODEC_CAP_INIT_CLEANUP,
++    .flush = h264_decode_flush, .p.profiles = NULL_IF_CONFIG_SMALL(ff_h264_profiles),
++    .p.priv_class = &h264_class
++};
