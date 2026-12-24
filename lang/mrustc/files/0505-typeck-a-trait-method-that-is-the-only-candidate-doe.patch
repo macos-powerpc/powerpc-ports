@@ -1,0 +1,261 @@
+From 13e4f92dabd9bd5e8af5c578f90051299a32293e Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 00:07:21 +0000
+Subject: [PATCH] typeck: a trait method that is the only candidate doesn't
+ wait for the receiver's ivars
+
+just 1.60.0 (port just), src/analyzer.rs:
+
+    let mut list_features = Vec::new();            // :61
+    ..
+      list_features.extend(&ast.list_features);    // :72, Vec<(ListFeature, Token)>
+    ..
+      for (feature, token) in list_features {      // :284
+        .. CompileErrorKind::ListFeature(*feature) ..
+
+    analyzer.rs:72:48 error:0: Failed to find an impl of
+      ::"core-0_0_0"::marker::Copy for
+      (::"just-1_60_0"::list_feature::ListFeature,::"just-1_60_0"::token::Token,)
+
+`Vec<T>` has two `Extend` impls: `Extend<T>`, and `Extend<&'a T>` where
+`T: Copy`. `Token` is not Copy, so the vector holds references.
+
+rustc takes `Extend::extend` when it checks the call: the method probe keeps
+a trait candidate whose predicate may hold (method/probe.rs `consider_probe`,
+`predicate_may_hold`) and leaves `Vec<?T>: Extend<?A>` as an obligation of
+the call.  Once the argument gives `?A = &(ListFeature, Token)`, selection
+winnows the impl candidates by their `where` clauses (traits/select
+`candidate_from_obligation_no_cache`, `evaluate_candidate`): the tuple is not
+Copy, `Extend<T>` is the one left, `?T` is the reference, and the `for`
+pattern binds through it.
+
+The selection half already works here: `ftic_check_params` drops an impl
+whose bound fails and `check_associated` equates with the only one left. The
+call never got that far. Since 0144 a trait impl that only matches fuzzily
+because of ivars in the receiver makes the method lookup wait for them, and
+on `Vec<_>` both impls do (`_` against the trait's own parameter, and
+`_: Copy`). So there was no `Extend` bound, the only hint for `_` was the
+`for` pattern, and the plain "IVar possibilities" stage took it: a tuple by
+value.  The paused lookup ran after that, and `Vec<(_, _)>:
+Extend<&(ListFeature, Token)>` leaves only the `T: Copy` impl.
+
+0144 is for a receiver where another method is meant once the ivar is known
+(http-body's `Pin<_>`: the impl for `Pin<P>`, or the one for its Deref
+target). Where there is no other method the wait gains nothing and lets
+weaker hints in: 0158 moved such lookups ahead of the fallbacks for that
+reason (http-body-util, ratatui-widgets), which was not early enough here.
+The wait is now decided the way 0494 does it for an inherent method.
+`find_method` counts the fuzzy impl as undecided instead of throwing, and
+`autoderef_find_method_probe` waits only when there is another candidate at
+the same step or further down the deref chain, or the chain can't be followed
+yet. The same method met again down the chain is not another candidate
+(a `&mut Vec<_>` receiver finds `extend` by value, and once more through the
+autoref of `Vec<_>`); this holds for the inherent case as well, and the walk
+down the chain is bounded, since a Deref impl can name its own type. Without
+another candidate the method is the answer whatever the ivars become: it is
+taken at once, and its bounds choose the impl. `DeferredOnFuzzyImpl` is gone.
+
+VERSION_SERIES 505.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/src/hir_typeck/expr_cs.hpp b/src/hir_typeck/expr_cs.hpp
+index e448a3c4..296723e4 100644
+--- a/src/hir_typeck/expr_cs.hpp
++++ b/src/hir_typeck/expr_cs.hpp
+@@ -166,7 +166,7 @@ struct Context
+     ::std::vector< ::HIR::ExprNode*>    to_visit;
+     /// Callback-based revisits (e.g. for slice patterns handling slices/arrays)
+     ::std::vector< ::std::unique_ptr<Revisitor> >   adv_revisits;
+-    /// A method lookup in `to_visit` paused on a Fuzzy-only trait impl (`TraitResolution::DeferredOnFuzzyImpl`)
++    /// A method lookup in `to_visit` paused on an impl that only matches fuzzily (`autoderef_find_method`)
+     bool m_has_fuzzy_deferred_method = false;
+ 
+     // Keep track of if an ivar is used in a context where it has to be Sized
+diff --git a/src/hir_typeck/helpers.cpp b/src/hir_typeck/helpers.cpp
+index 39149cb3..e5a7d1f0 100644
+--- a/src/hir_typeck/helpers.cpp
++++ b/src/hir_typeck/helpers.cpp
+@@ -5409,32 +5409,42 @@ unsigned int TraitResolution::autoderef_find_method_probe(const Span& sp,
+         if( !possibilities.empty() )
+         {
+             DEBUG("FOUND " << possibilities.size() << " options: " << possibilities);
+-            // rustc probes with the receiver's type parameters known (it checks in order) and passes over an inherent
+-            // method whose impl's `where` clauses fail, for a trait's or one further down the deref chain. With those
+-            // parameters still ivars the clauses aren't decided: wait when there is such another candidate.
++            // rustc probes with the receiver's type parameters known (it checks in order) and passes over a method
++            // whose impl's `where` clauses fail, for another at this step or further down the deref chain. With those
++            // parameters still ivars the clauses aren't decided: wait when there is such another candidate (the same
++            // method met again through an autoref isn't one).
+             if( defer_fuzzy_impls && n_undecided > 0 )
+             {
+                 bool has_other = possibilities.size() > n_undecided;
+-                if( !has_other )
++                ::HIR::TypeRef  tmp_next;
++                const auto* next_ty = &ty;
++                // (bounded: a `Deref` impl can name its own type)
++                for(unsigned n_deref = 0; !has_other && n_deref < 16; n_deref ++)
+                 {
+-                    ::HIR::TypeRef  tmp_next;
+-                    const auto* next_ty = this->type_is_owned_box(sp, ty);
+                     bool deref_ambiguous = false;
++                    const auto* inner_ty = this->type_is_owned_box(sp, this->m_ivars.get_type(*next_ty));
++                    next_ty = inner_ty ? inner_ty : this->autoderef(sp, *next_ty,  tmp_next, &deref_ambiguous);
+                     if( !next_ty ) {
+-                        next_ty = this->autoderef(sp, ty,  tmp_next, &deref_ambiguous);
+-                    }
+-                    if( next_ty ) {
+-                        ::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>> deeper;
+-                        auto rv = this->autoderef_find_method_probe(sp, traits, ivars, val_ivars, *next_ty, method_name, deeper, false, nullptr, nullptr);
+-                        has_other = (rv == ~0u || !deeper.empty());
+-                    }
+-                    else {
+                         has_other = deref_ambiguous;
++                        break;
++                    }
++                    ::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>> deeper;
++                    auto rv = this->autoderef_find_method_probe(sp, traits, ivars, val_ivars, *next_ty, method_name, deeper, false, nullptr, nullptr);
++                    if( rv != ~0u && deeper.empty() ) {
++                        break;
+                     }
++                    auto is_same = [&](const auto& d) {
++                        for(const auto& p : possibilities) {
++                            if( p.second == d.second )
++                                return true;
++                        }
++                        return false;
++                        };
++                    has_other = rv == ~0u || !::std::all_of(deeper.begin(), deeper.end(), is_same);
+                 }
+                 if( has_other )
+                 {
+-                    DEBUG("Inherent method's impl bounds wait on receiver ivars and another candidate exists, deferring");
++                    DEBUG("Impl bounds wait on receiver ivars and another candidate exists, deferring");
+                     if( out_deferred_on_fuzzy ) {
+                         *out_deferred_on_fuzzy = true;
+                     }
+@@ -5470,12 +5480,6 @@ unsigned int TraitResolution::autoderef_find_method_probe(const Span& sp,
+     } catch(const TraitResolution::RecursionDetected& ) {
+         DEBUG("Recursion detected, deferring");
+         return ~0u;
+-    } catch(const TraitResolution::DeferredOnFuzzyImpl& ) {
+-        DEBUG("Trait impl match depends on receiver ivars, deferring");
+-        if( out_deferred_on_fuzzy ) {
+-            *out_deferred_on_fuzzy = true;
+-        }
+-        return ~0u;
+     }
+ }
+ 
+@@ -5612,7 +5616,7 @@ bool TraitResolution::find_method(const Span& sp,
+     AutoderefBorrow borrow_type, /* Out -> */::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>>& possibilities,
+     bool defer_fuzzy_impls,
+     /* Out -> */bool* out_skipped_unstable,
+-    /* Out -> */unsigned* out_n_undecided_inherent
++    /* Out -> */unsigned* out_n_undecided
+     ) const
+ {
+     bool rv = false;
+@@ -5624,12 +5628,14 @@ bool TraitResolution::find_method(const Span& sp,
+     // Committing to it binds the call to that impl, and when the ivar later resolves to a type that fails the bound
+     // (`&T: DerefMut`) typeck errors ("Failed to find an impl") where rustc, probing with the resolved type, rejects
+     // the impl and auto-derefs to the one that applies (`T: Body`; http-body 1.0.1 `Pin::new(&**self).is_end_stream()`).
+-    // When asked (outside fallback mode), wait for the receiver instead; fallback mode commits as before. Only when
+-    // nothing else was found at this level: an inherent method or an exact match beats the fuzzy impl as it always did.
+-    auto defer_if_only_fuzzy = [&](::HIR::Compare cmp, const ::HIR::TypeRef& self_ty) {
+-        if( defer_fuzzy_impls && cmp == ::HIR::Compare::Fuzzy && possibilities.empty() && type_contains_unbounded_ivars(m_ivars, self_ty) ) {
+-            DEBUG("Impl only matches if the ivars in " << m_ivars.fmt_type(self_ty) << " resolve a particular way, deferring");
+-            throw DeferredOnFuzzyImpl();
++    // When asked (outside fallback mode), count it as undecided: the caller waits for the receiver if there is another
++    // candidate, as for an inherent method. Only when nothing else was found at this level: an inherent method or
++    // an exact match beats the fuzzy impl as it always did.
++    auto count_if_only_fuzzy = [&](::HIR::Compare cmp, const ::HIR::TypeRef& self_ty) {
++        if( defer_fuzzy_impls && out_n_undecided && cmp == ::HIR::Compare::Fuzzy && possibilities.empty()
++            && type_contains_unbounded_ivars(m_ivars, self_ty) ) {
++            DEBUG("Impl only matches if the ivars in " << m_ivars.fmt_type(self_ty) << " resolve a particular way");
++            *out_n_undecided += 1;
+         }
+         };
+ 
+@@ -5689,7 +5695,7 @@ bool TraitResolution::find_method(const Span& sp,
+         if( cmp != HIR::Compare::Unequal && !skip_unstable(impl.m_methods.at(method_name).data) )
+         {
+             // A `where` clause naming an impl parameter that is still an ivar in the receiver: not known to hold
+-            if( cmp == ::HIR::Compare::Fuzzy && out_n_undecided_inherent )
++            if( cmp == ::HIR::Compare::Fuzzy && out_n_undecided )
+             {
+                 auto param_undecided = [&](const ::HIR::TypeRef& t)->bool {
+                     const auto* g = t.data().opt_Generic();
+@@ -5706,7 +5712,7 @@ bool TraitResolution::find_method(const Span& sp,
+                         undecided = undecided || visit_ty_with(t, param_undecided);
+                     if( undecided ) {
+                         DEBUG("Bound " << be->type << " : " << be->trait << " waits on receiver ivars");
+-                        *out_n_undecided_inherent += 1;
++                        *out_n_undecided += 1;
+                         break;
+                     }
+                 }
+@@ -5852,7 +5858,7 @@ bool TraitResolution::find_method(const Span& sp,
+                         return !(defer_fuzzy_impls && cmp == ::HIR::Compare::Fuzzy);
+                         });
+                     if( crate_impl_found ) {
+-                        defer_if_only_fuzzy(impl_cmp, *self_ty);
++                        count_if_only_fuzzy(impl_cmp, *self_ty);
+                         DEBUG("Found trait impl " << m_current_trait_path->m_path << trait_params << " for " << *self_ty << " ("<<m_ivars.fmt_type(*self_ty)<<")");
+                         possibilities.push_back(::std::make_pair( borrow_type, ::HIR::Path(self_ty->clone(), ::HIR::GenericPath( final_trait_path.m_path, mv$(trait_params) ), method_name, {}) ));
+                         DEBUG("++ " << possibilities.back());
+@@ -6160,7 +6166,7 @@ bool TraitResolution::find_method(const Span& sp,
+                 impl_cmp = ::HIR::Compare::Equal;
+             }
+             if( crate_impl_found ) {
+-                defer_if_only_fuzzy(impl_cmp, self_ty);
++                count_if_only_fuzzy(impl_cmp, self_ty);
+                 DEBUG("Found trait impl " << found_trait_path << trait_params << " for " << self_ty << " ("<<m_ivars.fmt_type(self_ty)<<")");
+                 possibilities.push_back(::std::make_pair( borrow_type, ::HIR::Path(self_ty.clone(), ::HIR::GenericPath( found_trait_path, mv$(trait_params) ), method_name, {}) ));
+                 DEBUG("++ " << possibilities.back());
+diff --git a/src/hir_typeck/helpers.hpp b/src/hir_typeck/helpers.hpp
+index c0f3d27a..bf679881 100644
+--- a/src/hir_typeck/helpers.hpp
++++ b/src/hir_typeck/helpers.hpp
+@@ -267,9 +267,6 @@ public:
+     bool find_trait_impls_types(const Span& sp, const ::HIR::SimplePath& trait, const ::HIR::PathParams& params, const ::HIR::TypeRef& type,  t_cb_trait_impl_r callback) const;
+ 
+     struct RecursionDetected {};
+-    /// Thrown by `find_method` when the only trait impl matching the receiver does so fuzzily because of ivars inside the
+-    /// receiver type (and the caller asked to wait for those). `autoderef_find_method` turns it into a "pause" (~0u).
+-    struct DeferredOnFuzzyImpl {};
+ 
+ private:
+     ::HIR::Compare check_auto_trait_impl_destructure(const Span& sp, const ::HIR::SimplePath& trait, const ::HIR::PathParams* params_ptr, const ::HIR::TypeRef& type) const;
+@@ -334,14 +331,14 @@ public:
+     };
+     friend ::std::ostream& operator<<(::std::ostream& os, const AllowedReceivers& x);
+     /// - `out_skipped_unstable` (if set): skip the methods of an unstable feature the crate hasn't enabled, and record that one was
+-    /// - `out_n_undecided_inherent` (if set): counts the inherent methods added whose impl has a `where` clause that
+-    ///   ivars inside the receiver leave undecided
++    /// - `out_n_undecided` (if set): counts the methods added whose impl has a `where` clause that ivars inside the
++    ///   receiver leave undecided (a trait's only with `defer_fuzzy_impls`)
+     bool find_method(const Span& sp,
+             const HIR::t_trait_list& traits, const ::std::vector<unsigned>& ivars, const ::std::vector<unsigned>& val_ivars, const ::HIR::TypeRef& ty, const RcString& method_name, MethodAccess access,
+             AutoderefBorrow borrow_type, /* Out -> */::std::vector<::std::pair<AutoderefBorrow,::HIR::Path>>& possibilities,
+             bool defer_fuzzy_impls = false,
+             /* Out -> */bool* out_skipped_unstable = nullptr,
+-            /* Out -> */unsigned* out_n_undecided_inherent = nullptr
++            /* Out -> */unsigned* out_n_undecided = nullptr
+             ) const;
+ 
+     typedef ::std::function<bool(const ::HIR::Function&)>  t_cb_method_filter;
+diff --git a/src/version.cpp b/src/version.cpp
+index 84347ef6..c6612381 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  504
++#define VERSION_SERIES  505
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

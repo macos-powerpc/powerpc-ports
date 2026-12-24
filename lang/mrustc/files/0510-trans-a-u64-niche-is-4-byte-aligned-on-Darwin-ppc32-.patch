@@ -1,0 +1,181 @@
+From e0873450d078aaa05e6781f5e20436cd4924881c Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 18:56:34 +0000
+Subject: [PATCH] trans: a u64 niche is 4-byte aligned on Darwin ppc32, one in
+ a packed struct not aligned at all
+
+rmux-core 0.11.0 (port rmux):
+
+    Assertion failed: (niche_offset % niche_align == 0), function
+    make_type_repr_enum, file src/trans/target.cpp, line 2199.
+
+    #[repr(u64)] pub enum MouseLocation { .. }
+    pub(super) fn mouse_key_name(key: KeyCode) -> Option<String> {
+        let (kind, button, location) = decode_mouse_key(key)?;
+
+The type behind the `?` is `ControlFlow<Option<Infallible>, (MouseEventType, u64,
+MouseLocation)>`, and its niche the 8-byte tag of MouseLocation. Darwin
+PowerPC 32-bit places an 8-byte field that isn't the first at a 4-byte
+boundary; the tag is at 12, and the assertion wanted a multiple of 8.  Such
+a tag at the end of the data is a niche since 0504.
+
+The variants without the niche get a struct with their own data, padding,
+and an integer for the tag.  Three things were wrong with it:
+
+- The data's end was rounded up to 8 to find the padding, while the integer
+  goes to the next multiple of 4. With data that ends in between, as in
+  `enum E { B(u64, Loc), C(u8) }`, no padding was added and C's tag was
+  written at offset 4 where the enum's is at 8: no error, and a later read
+  got half of the tag and 4 bytes of whatever was there.  The alignment of
+  the field is used now, for the assertion as well.
+- With no data at all, as in `ControlFlow<(), ..>`, the padding is the first
+  member of the C struct, and an array of bytes doesn't raise the struct's
+  alignment to 8 as a leading u64 does. The alignment calculated here was 8,
+  and GCC refused the C (`size of array 'alignof_assert_..' is negative`).
+  This goes for the struct itself and for a type that has the enum as its
+  first field.
+- In a `repr(packed)` struct a niche is at any offset, on every target, and
+  the other variants' structs, which aren't packed, can't have an integer
+  there. Such a niche is passed over now if another variant needs the
+  field; the enum gets a tag of its own (rustc uses the niche). With only
+  unit variants it is used as before.
+
+rmux-core's command of the port build compiles. The layout of a type that
+compiled before stays the same, except for the misplaced tag.
+
+VERSION_SERIES 510.
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/src/trans/target.cpp b/src/trans/target.cpp
+index 5629d1ab..ed10e8fa 100644
+--- a/src/trans/target.cpp
++++ b/src/trans/target.cpp
+@@ -1256,7 +1256,8 @@ namespace {
+             if( !best || f.offset < best->offset )
+                 best = &f;
+         }
+-        return best ? &best->ty : nullptr;
++        // An enum variant with nothing before its niche tag starts with a padding array of bytes
++        return best && best->offset == 0 ? &best->ty : nullptr;
+     }
+ 
+     /// The natural alignment of the "innermost first field" of a type, as GCC's
+@@ -1385,9 +1386,11 @@ namespace {
+         {
+             for(const auto& e : ents)
+             {
+-                if( e.field != ~0u && e.size != 0 )
++                if( e.size != 0 )
+                 {
+-                    max_align = ::std::max(max_align, darwin_ppc32_first_field_align(sp, resolve, e.ty));
++                    // (forced padding is an array of bytes)
++                    if( e.field != ~0u )
++                        max_align = ::std::max(max_align, darwin_ppc32_first_field_align(sp, resolve, e.ty));
+                     break;
+                 }
+             }
+@@ -1581,6 +1584,27 @@ namespace {
+         return ofs;
+     }
+ 
++    /// The integer type that a niche is accessed as in the variants without it
++    ::HIR::TypeRef get_niche_type(const Span& sp, const TypeRepr::FieldPath& niche_path)
++    {
++        switch( niche_path.size )
++        {
++        case 1: return ::HIR::CoreType::U8 ;
++        case 2: return ::HIR::CoreType::U16;
++        case 4: return ::HIR::CoreType::U32;
++        case 8: return ::HIR::CoreType::U64;
++        default:    BUG(sp, "Unknown niche size: " << niche_path);
++        }
++    }
++    /// The alignment that integer is placed with as a field after others (not its natural one on Darwin PowerPC 32-bit,
++    /// see `make_type_repr_struct__inner`)
++    size_t get_niche_field_align(const Span& sp, const StaticTraitResolve& resolve, const TypeRepr::FieldPath& niche_path)
++    {
++        size_t size = 0, align = 0;
++        Target_GetSizeAndAlignOf(sp, resolve, get_niche_type(sp, niche_path), size, align);
++        return Target_IsDarwinPPC32() && align == 8 ? 4 : align;
++    }
++
+     /// <summary>
+     /// Locate a suitable niche location in the given path (an enum that has space in its tag)
+     /// </summary>
+@@ -2029,6 +2053,14 @@ namespace {
+                         }
+                         DEBUG("Niche optimisation: max_var_size=" << max_var_size << " n_match=" << n_match << " biggest_var=" << biggest_var << " min_offset=" << min_offset);
+ 
++                        // Do the other variants need a field for the tag? (unit variants have no struct)
++                        bool needs_tag_field = false;
++                        for( size_t i = 0; i < variants.size(); i ++ )
++                        {
++                            if( i != biggest_var && e[i].type != HIR::TypeRef::new_unit() )
++                                needs_tag_field = true;
++                        }
++
+                         if( n_match == 1 )
+                         {
+                             for(size_t i = 0; i < reprs[biggest_var]->fields.size(); i ++)
+@@ -2055,6 +2087,11 @@ namespace {
+                                         nz_path.index = i;
+                                         ::std::reverse(nz_path.sub_fields.begin(), nz_path.sub_fields.end());
+                                         niche_offset = get_offset(sp, resolve, &*reprs[biggest_var], nz_path);
++                                        if( needs_tag_field && niche_offset % get_niche_field_align(sp, resolve, nz_path) != 0 ) {
++                                            // In a packed struct. The other variants' structs aren't packed, so can't have it there.
++                                            DEBUG("Ignore misaligned niche @" << niche_offset << " (path=" << nz_path << ")");
++                                            continue ;
++                                        }
+                                         ::std::reverse(nz_path.sub_fields.begin(), nz_path.sub_fields.end());
+ 
+                                         nz_path.sub_fields.push_back(i);
+@@ -2137,17 +2174,10 @@ namespace {
+                         {
+                             const auto& niche_path = rv.variants.as_Linear().field;
+ 
+-                            ::HIR::TypeRef  niche_ty;
+-                            switch( niche_path.size )
+-                            {
+-                            case 1: niche_ty = ::HIR::CoreType::U8 ;    break;
+-                            case 2: niche_ty = ::HIR::CoreType::U16;    break;
+-                            case 4: niche_ty = ::HIR::CoreType::U32;    break;
+-                            case 8: niche_ty = ::HIR::CoreType::U64;    break;
+-                            default:    BUG(sp, "Unknown niche size: " << niche_path);
+-                            }
++                            const auto niche_ty = get_niche_type(sp, niche_path);
+                             size_t niche_size, niche_align;
+                             Target_GetSizeAndAlignOf(sp, resolve, niche_ty, niche_size, niche_align);
++                            const auto niche_field_align = get_niche_field_align(sp, resolve, niche_path);
+                             // Generate raw struct reprs for all variants
+                             // - Add `non_niche_offset` to all variants
+                             assert(reprs.size() == variants.size());
+@@ -2193,11 +2223,10 @@ namespace {
+                                             max_ofs = std::max(max_ofs, f.offset + get_size_or_zero(sp, resolve, f.ty));
+                                         }
+                                         // - Round up to the niche's alignment
+-                                        if( max_ofs % niche_align != 0 ) {
+-                                            max_ofs += niche_align - (max_ofs % niche_align);
++                                        if( max_ofs % niche_field_align != 0 ) {
++                                            max_ofs += niche_field_align - (max_ofs % niche_field_align);
+                                         }
+-                                        assert(niche_offset % niche_align == 0);
+-                                        assert(max_ofs % niche_align == 0);
++                                        assert(niche_offset % niche_field_align == 0);
+                                         ASSERT_BUG(sp, niche_offset >= max_ofs,
+                                             "Niche offset (" << niche_offset << ") overlaps with variant data (" << max_ofs << ")");
+                                         auto req_padding = niche_offset - max_ofs;
+diff --git a/src/version.cpp b/src/version.cpp
+index fcffcb79..ad2ed399 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  509
++#define VERSION_SERIES  510
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

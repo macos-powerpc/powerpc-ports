@@ -1,0 +1,150 @@
+From 033eed3495d008931398192df1aac923c9cb6205 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 20:43:45 +0000
+Subject: [PATCH] mir: a coroutine's drop flags that start set are stored when
+ its body starts
+
+    async fn f(k: bool) {
+        let g = lock();
+        if k { drop(g); }
+        other().await;
+    }
+
+With `k` false the guard was never dropped, neither at the end nor when
+the suspended future was dropped, and nothing said so.
+
+Whether a value is still there is a drop flag then. Flags that are needed
+after a suspension are bits in the coroutine's state, written where the MIR
+sets them. The state is zeroed when the future is created, but a flag may
+start as true and be cleared where the value is moved: its bit was never
+set, so the value counted as moved on every path.
+
+The flags that start set are now stored in the state in the block where
+the body starts, which runs once.
+
+The pass that removes unused drop flags counted setting and loading a flag as
+a use, but not storing it. That store may now be the only use left, e.g. in
+rmux-server 0.11.0's `read_from_pane`, and got the index of no flag:
+`ASSERT idx < fcn.drop_flags.size() failed - df4294967295 out of range`.
+It is counted too.
+
+VERSION_SERIES 513.
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/src/mir/from_hir.cpp b/src/mir/from_hir.cpp
+index 5d548e47..a088ec43 100644
+--- a/src/mir/from_hir.cpp
++++ b/src/mir/from_hir.cpp
+@@ -110,6 +110,10 @@ namespace {
+             rv = ::MIR::LValue::new_Field(mv$(rv), 0);   // .idx
+             return rv;
+         }
++        /// Where the body starts, entered once
++        ::MIR::BasicBlockId generator_start_block() const {
++            return m_generator_state.states.front().entrypoint;
++        }
+         const std::set<unsigned>& generator_drop_flags() const {
+             return m_generator_state.saved_drop_flags;
+         }
+@@ -3464,22 +3468,24 @@ namespace {
+                     return true;
+                 }
+ 
++                static ::MIR::LValue get_drop_flags_slot(unsigned drop_flags_field)
++                {
++                    ::MIR::LValue   slot = ::MIR::LValue::new_Argument(0);
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));  // Pin.ptr
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Deref());   // *
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));    // .0
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Downcast(1));   // .value (From MaybeUninit)
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));   // .value (From ManuallyDrop)
++                    slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(drop_flags_field));   // .drop_flags
++                    return slot;
++                }
++
+                 bool visit_stmt(::MIR::Statement& stmt) override
+                 {
+-                    auto get_drop_flags_slot = [this]()->MIR::LValue {
+-                        ::MIR::LValue   slot = ::MIR::LValue::new_Argument(0);
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));  // Pin.ptr
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Deref());   // *
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));    // .0
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Downcast(1));   // .value (From MaybeUninit)
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(0));   // .value (From ManuallyDrop)
+-                        slot.m_wrappers.push_back(::MIR::LValue::Wrapper::new_Field(m_drop_flags_field));   // .drop_flags
+-                        return slot;
+-                    };
+                     if( auto* s = stmt.opt_Drop() ) {
+                         if( m_drop_flag_mapping.count(s->flag_idx) != 0 ) {
+                             // `LoadDropFlag(df$N, src_lv, bit_num)`, where `src_lv` is an array of `u8`
+-                            auto slot = get_drop_flags_slot();
++                            auto slot = get_drop_flags_slot(m_drop_flags_field);
+                             unsigned bit_num = m_drop_flag_mapping.at(s->flag_idx);
+                             m_new_statements.push_back(::MIR::Statement::make_LoadDropFlag({
+                                 s->flag_idx,
+@@ -3490,7 +3496,7 @@ namespace {
+                     }
+                     else if(auto* s = stmt.opt_SetDropFlag() ) {
+                         if( m_drop_flag_mapping.count(s->other) != 0 ) {
+-                            auto slot = get_drop_flags_slot();
++                            auto slot = get_drop_flags_slot(m_drop_flags_field);
+                             unsigned bit_num = m_drop_flag_mapping.at(s->other);
+                             // `LoadDropFlag(df$N, src_lv, bit_num)`, where `src_lv` is an array of `u8`
+                             m_new_statements.push_back(::MIR::Statement::make_LoadDropFlag({
+@@ -3503,7 +3509,7 @@ namespace {
+                             // Copy this statement to the output queue, and then rewrite to be:
+                             m_new_statements.push_back(*s);
+                             // `SaveDropFlag(dst_lv, bit_num, df$N)`
+-                            auto slot = get_drop_flags_slot();
++                            auto slot = get_drop_flags_slot(m_drop_flags_field);
+                             unsigned bit_num = m_drop_flag_mapping.at(s->idx);
+                             stmt = ::MIR::Statement::make_SaveDropFlag({
+                                 std::move(slot),
+@@ -3549,6 +3555,17 @@ namespace {
+                 }
+             };
+             Rewriter(mappings, drop_flag_mapping, drop_flags_field_idx).rewrite_fcn(fcn);
++            // - The state starts zeroed, store the flags that start set
++            {
++                ::std::vector< ::MIR::Statement>    init;
++                for(const auto& m : drop_flag_mapping)
++                {
++                    if( fcn.drop_flags.at(m.first) )
++                        init.push_back(::MIR::Statement::make_SaveDropFlag({ Rewriter::get_drop_flags_slot(drop_flags_field_idx), m.second, m.first }));
++                }
++                auto& stmts = fcn.blocks.at(ev.generator_start_block()).statements;
++                stmts.insert( stmts.begin(), ::std::make_move_iterator(init.begin()), ::std::make_move_iterator(init.end()) );
++            }
+ 
+             // 4. Generate drop glue for the generator type and save for later
+             // - Make a builder
+diff --git a/src/mir/optimise.cpp b/src/mir/optimise.cpp
+index f8fee394..07455e90 100644
+--- a/src/mir/optimise.cpp
++++ b/src/mir/optimise.cpp
+@@ -6085,6 +6085,10 @@ bool MIR_Optimise_GarbageCollect(::MIR::TypeResolve& state, ::MIR::Function& fcn
+             {
+                 used_dfs.at(e->idx) = true;
+             }
++            else if( const auto* e = stmt.opt_SaveDropFlag() )
++            {
++                used_dfs.at(e->idx) = true;
++            }
+         }
+ 
+         if( const auto* te = block.terminator.opt_Call() )
+diff --git a/src/version.cpp b/src/version.cpp
+index fbfbf706..29f9e0fc 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  512
++#define VERSION_SERIES  513
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

@@ -1,0 +1,174 @@
+From eb233611c382bc78d981fa5b1a423ffc4261a4b4 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 09:08:25 +0000
+Subject: [PATCH] hir_expand: the crate-wide static borrow passes skip an expression
+ constant evaluation expanded
+
+Constant evaluation takes the expression it needs through every pass up
+to MIR on its own (HIR::Crate::get_or_gen_mir): the marking of promotable
+borrows, lifetime inference, closure conversion, the lifting of marked
+borrows and const blocks, then lowering. The crate-wide passes come to
+the same expression later. Typeck and lifetime inference check the
+expression's stage and leave it; the two Static Borrow passes did not.
+They rely on the marks being cleared, which holds only as long as
+a second marking judges every borrow as the first did.
+
+It does not when a node changed in between. The previous commit removed
+one case (a lifted const block). A closure is another: one with a local
+of a generic type is not constant, the converted closure is.
+
+    const fn with_closure<T: Copy>(_v: T) -> &'static [u8; 3] {
+        let p = &(|x: T| x, b"abc");
+        p.1
+    }
+    pub const N: &'static [u8; 3] = with_closure::<u8>(1);
+
+    MIR ERROR: ::"cl"::const#0 BB0/1: operator(): Type mismatch:
+     dst : &'static [u8; 3]
+     src : &'#omitted [u8; 0]
+
+The function is lowered for `N`; the crate-wide marking then marked the
+borrow of the tuple, and the pass after it lifted the tuple out of the
+lowered body into `const#0`, which was lowered again with the byte
+string gone (lowering moves it out of the HIR literal). Without a byte
+string the result was a static nobody refers to: the function keeps
+the MIR it has.
+
+Both crate-wide passes now leave an expression whose stage is SbcRequest
+or later, in functions, statics, constants, enum discriminants and const
+generic arguments. Nothing is lost: the expression's own run did the
+marking and the lifting, and a value lifted out of it (stage Sbc) had its
+inner borrows lifted before it was extracted. A closure body converted
+during such a run is a function of its own at stage Typecheck and is
+still visited.
+
+VERSION_SERIES 507.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/src/hir_expand/static_borrow_constants.cpp b/src/hir_expand/static_borrow_constants.cpp
+index 4d8a73b8..822c2d47 100644
+--- a/src/hir_expand/static_borrow_constants.cpp
++++ b/src/hir_expand/static_borrow_constants.cpp
+@@ -28,6 +28,12 @@ namespace {
+ 
+ namespace static_borrow_constants {
+ 
++    // Constant evaluation takes an expression through every pass up to MIR on its own (`HIR::Crate::get_or_gen_mir`).
++    // The crate-wide passes leave such an expression alone: a node lifted out of it now would be lowered a second time.
++    static bool already_expanded(const ::HIR::ExprPtr& ep) {
++        return ep.m_state && ep.m_state->stage >= ::HIR::ExprState::Stage::SbcRequest;
++    }
++
+     /// <summary>
+     /// Mark borrows of promotable statics
+     /// </summary>
+@@ -544,6 +550,8 @@ namespace static_borrow_constants {
+             if( auto* e = c.opt_Unevaluated() )
+             {
+                 auto& ep = (*e)->expr;
++                if( already_expanded(*ep) )
++                    return ;
+                 ExprVisitor_Mark    ev(m_resolve, m_self_type, *ep);
+                 ev.visit_node_ptr( *ep );
+             }
+@@ -552,7 +560,7 @@ namespace static_borrow_constants {
+         // Code-containing items
+         // ------
+         void visit_function(::HIR::ItemPath p, ::HIR::Function& item) override {
+-            if( item.m_code )
++            if( item.m_code && !already_expanded(item.m_code) )
+             {
+                 auto _ = m_resolve.set_item_generics(item.m_params);
+                 DEBUG("Function code " << p);
+@@ -572,7 +580,7 @@ namespace static_borrow_constants {
+             }
+         }
+         void visit_static(::HIR::ItemPath p, ::HIR::Static& item) override {
+-            if( item.m_value )
++            if( item.m_value && !already_expanded(item.m_value) )
+             {
+                 ExprVisitor_Mark    ev(m_resolve, m_self_type, item.m_value);
+                 ev.visit_node_ptr(item.m_value);
+@@ -583,7 +591,7 @@ namespace static_borrow_constants {
+             }
+         }
+         void visit_constant(::HIR::ItemPath p, ::HIR::Constant& item) override {
+-            if( item.m_value )
++            if( item.m_value && !already_expanded(item.m_value) )
+             {
+                 ExprVisitor_Mark    ev(m_resolve, m_self_type, item.m_value);
+                 ev.visit_node_ptr(item.m_value);
+@@ -602,7 +610,7 @@ namespace static_borrow_constants {
+                 {
+                     DEBUG("Enum value " << p << " - " << var.name);
+ 
+-                    if( var.expr )
++                    if( var.expr && !already_expanded(var.expr) )
+                     {
+                         ExprVisitor_Mark    ev(m_resolve, m_self_type, var.expr);
+                         ev.visit_node_ptr(var.expr);
+@@ -1265,6 +1273,8 @@ namespace static_borrow_constants {
+             HIR::Visitor::visit_constgeneric(c);
+             if( auto* e = c.opt_Unevaluated() )
+             {
++                if( already_expanded(*(*e)->expr) )
++                    return ;
+                 ExprVisitor_Mutate  ev(m_resolve, m_self_type, this->get_new_ty_cb(), *(*e)->expr);
+                 ev.visit_node_ptr( *(*e)->expr );
+             }
+@@ -1273,7 +1283,7 @@ namespace static_borrow_constants {
+         // Code-containing items
+         // ------
+         void visit_function(::HIR::ItemPath p, ::HIR::Function& item) override {
+-            if( item.m_code )
++            if( item.m_code && !already_expanded(item.m_code) )
+             {
+                 auto _ = m_resolve.set_item_generics(item.m_params);
+                 m_is_const = item.m_const;
+@@ -1290,8 +1300,11 @@ namespace static_borrow_constants {
+         void visit_static(::HIR::ItemPath p, ::HIR::Static& item) override {
+             if( item.m_value )
+             {
+-                ExprVisitor_Mutate  ev(m_resolve, m_self_type, this->get_new_ty_cb(), item.m_value);
+-                ev.visit_node_ptr(item.m_value);
++                if( !already_expanded(item.m_value) )
++                {
++                    ExprVisitor_Mutate  ev(m_resolve, m_self_type, this->get_new_ty_cb(), item.m_value);
++                    ev.visit_node_ptr(item.m_value);
++                }
+ 
+ 
+                 // The evaluated value goes into the rlib for every immutable static whose bytes cannot change:
+@@ -1308,7 +1321,7 @@ namespace static_borrow_constants {
+             }
+         }
+         void visit_constant(::HIR::ItemPath p, ::HIR::Constant& item) override {
+-            if( item.m_value )
++            if( item.m_value && !already_expanded(item.m_value) )
+             {
+                 m_is_const = true;
+                 ExprVisitor_Mutate  ev(m_resolve, m_self_type, this->get_new_ty_cb(), item.m_value);
+@@ -1324,7 +1337,7 @@ namespace static_borrow_constants {
+                 {
+                     DEBUG("Enum value " << p << " - " << var.name);
+ 
+-                    if( var.expr )
++                    if( var.expr && !already_expanded(var.expr) )
+                     {
+                         ExprVisitor_Mutate  ev(m_resolve, m_self_type, this->get_new_ty_cb(), var.expr);
+                         ev.visit_node_ptr(var.expr);
+diff --git a/src/version.cpp b/src/version.cpp
+index 773a6627..0dcd9a4e 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  506
++#define VERSION_SERIES  507
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

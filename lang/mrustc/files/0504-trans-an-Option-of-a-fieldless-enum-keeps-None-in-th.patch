@@ -1,0 +1,202 @@
+From 57b567cd53b863b2cea685eb55616d26f3006b22 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 00:00:49 +0000
+Subject: [PATCH 504/504] trans: an Option of a fieldless enum keeps None in
+ the enum's unused values
+
+tracing-core 0.1.37 (py314-maturin 1.17.0) src/metadata.rs:694:
+
+    const OFF_USIZE: usize = unsafe { core::mem::transmute(LevelFilter::OFF) };
+
+    <null> BUG: ASSERT FAIL: src/hir_conv/constant_evaluation.cpp:390:
+    ofs <= length && len <= length && ofs+len <= length: OOB write: 0+8 out of 4
+
+`LevelFilter` is `Option<Level>`, `Level` wraps the `#[repr(usize)]`
+fieldless enum `LevelInner` (values 0..=4). rustc keeps `None` in the
+enum's first unused value, so the Option is one usize, and the crate
+transmutes it.  mrustc gave it its own tag: on the G5 `Option<LevelInner>`
+was 8 bytes (rustc 4), `Option<enum { A, B, C }>` 2 (rustc 1), only bool
+and char had value niches. get_variant_niche_path accepted an enum tag as
+a niche only when it ended BEFORE `max_offset` (`<`, upstream a3b8b956),
+while every other arm takes a field that ends at it; so the tag of
+a fieldless enum, which is the whole variant, never was one. Both enum-tag
+arms (Linear, Values) take `<=` now.
+
+The values follow rustc's numbering as well: rustc stores the niche
+variants from the niche start counting from the first variant kept there
+(`niche_start + (i - first)`), mrustc from variant 0, so a data variant
+at index 0 left a hole (`Result<E3, ()>::Err` was 4, rustc 3;
+`Result<bool, ()>::Err` 3, rustc 2) and a nested niche started one late
+(`Option<Option<E3>>::None` 5, rustc 4). The Linear mode keeps `offset +
+i` per variant; in a niche `offset` is now one below the niche start when
+the data variant is variant 0, the next free value is one past the last
+niche variant (`value_end`), and every reader maps a value to its variant
+through `variant_for` (codegen's one-arm `if` tests `< niche_start()`;
+const eval and get_enum_variant, which now also reports the data variant
+as having no tag). A data variant in the middle keeps rustc's hole.
+Signed reprs (`Option<Ordering>`) still get a tag (a negative value in
+`Values` is never a niche here; rustc uses one): sizes differ there.
+
+This changes the layout of `Option`/`Result`-like enums of fieldless enums
+everywhere, libstd included: VERSION_SERIES_FLOOR is 504, so an rlib
+written by an older compiler is refused ("below the floor .. delete it
+and rebuild it") instead of being linked with the old layout.
+rlib-series-test runs its old/unstamped cases with the test hook
+MRUSTC_SERIES_FLOOR=0 and checks the compiled floor in a new part (h).
+
+VERSION_SERIES 504.
+
+Assisted-by: Claude Opus 5.5 <noreply@anthropic.com>
+---
+
+diff --git a/src/hir_conv/constant_evaluation.cpp b/src/hir_conv/constant_evaluation.cpp
+index 7050fa4d..5b144e52 100644
+--- a/src/hir_conv/constant_evaluation.cpp
++++ b/src/hir_conv/constant_evaluation.cpp
+@@ -2597,14 +2597,8 @@ namespace HIR {
+                 }
+             TU_ARMA(Linear, ve) {
+                 auto v = lit.slice( enm_repr->get_offset(state.sp, resolve, ve.field), ve.field.size).read_uint(state, 8*ve.field.size).truncate_u64();
+-                if( v < ve.offset ) {
+-                    var_idx = ve.field.index;
+-                    DEBUG("VariantMode::Linear - Niche #" << var_idx);
+-                }
+-                else {
+-                    var_idx = v - ve.offset;
+-                    DEBUG("VariantMode::Linear - Other #" << var_idx);
+-                }
++                var_idx = ve.variant_for(v);
++                DEBUG("VariantMode::Linear - #" << var_idx);
+                 }
+             TU_ARMA(Values, ve) {
+                 auto v = lit.slice( enm_repr->get_offset(state.sp, resolve, ve.field), ve.field.size).read_uint(state, 8*ve.field.size);
+@@ -3227,7 +3221,7 @@ namespace HIR {
+                             }
+                         TU_ARMA(Linear, ve) {
+                             auto v = lit.slice( enm_repr->get_offset(state.sp, resolve, ve.field), ve.field.size).read_uint(state, 8*ve.field.size).truncate_u64();
+-                            discr = U128( (v < ve.offset) ? ve.field.index : v - ve.offset );
++                            discr = U128( ve.variant_for(v) );
+                             }
+                         TU_ARMA(Values, ve) {
+                             discr = lit.slice( enm_repr->get_offset(state.sp, resolve, ve.field), ve.field.size).read_uint(state, 8*ve.field.size);
+diff --git a/src/trans/codegen_c.cpp b/src/trans/codegen_c.cpp
+index 8b2853a1..038a1649 100644
+--- a/src/trans/codegen_c.cpp
++++ b/src/trans/codegen_c.cpp
+@@ -5642,7 +5642,7 @@ namespace {
+                 {
+                     m_of << indent << "if( "; emit_variant();
+                     if( e.is_niche(odd_arm) ) {
+-                        m_of << " < " << e.offset;
++                        m_of << " < " << e.niche_start();
+                     }
+                     else {
+                         m_of << " == " << (e.offset + odd_arm);
+diff --git a/src/trans/target.cpp b/src/trans/target.cpp
+index 8a1786bf..5629d1ab 100644
+--- a/src/trans/target.cpp
++++ b/src/trans/target.cpp
+@@ -1697,13 +1697,14 @@ namespace {
+                     // Check that the offset of this tag field is >= min_offset
+                     auto ofs = get_offset(sp, resolve, r, ve.field);
+                     DEBUG("Linear - Tag offset: " << ofs);
+-                    if(min_offset <= ofs && ofs + ve.field.size < max_offset)
++                    // A tag that ends at `max_offset` fits (`Option<FieldlessEnum>`: the tag is the whole variant)
++                    if(min_offset <= ofs && ofs + ve.field.size <= max_offset)
+                     {
+                         out_path.size = ve.field.size;
+                         out_path.sub_fields.clear();
+                         out_path.sub_fields.insert(out_path.sub_fields.begin(), ve.field.sub_fields.rbegin(), ve.field.sub_fields.rend());
+                         out_path.sub_fields.push_back(ve.field.index);
+-                        return ve.offset + ve.num_variants; // NOTE: The niche variant leaves hole in the values.
++                        return ve.value_end();
+                     }
+                     }
+                 TU_ARMA(Values, ve) {
+@@ -1711,7 +1712,7 @@ namespace {
+                     DEBUG("Values - Tag offset: " << ofs);
+                     // A 128-bit tag (`repr(u128)`/`repr(i128)`) is never a niche: the niche users (Linear tags) treat
+                     // the tag as a C scalar, an emulated i128 is a struct
+-                    if(min_offset <= ofs && ofs + ve.field.size < max_offset && ve.field.size < 16)
++                    if(min_offset <= ofs && ofs + ve.field.size <= max_offset && ve.field.size < 16)
+                     {
+                         auto last_value = *std::max_element(ve.values.begin(), ve.values.end());
+                         if(last_value < U128(UINT_MAX))
+@@ -2062,7 +2063,7 @@ namespace {
+                                         DEBUG("Niche optimisation (trailing): value offset=" << offset << " path=" << nz_path << " (@" << niche_offset << ")");
+ 
+                                         assert(rv.variants.is_None());
+-                                        rv.variants = TypeRepr::VariantMode::make_Linear({ std::move(nz_path), offset, e.size() });
++                                        rv.variants = TypeRepr::VariantMode::make_Linear({ std::move(nz_path), offset - (biggest_var == 0 ? 1 : 0), e.size() });
+                                         break ;
+                                     }
+                                     else
+@@ -2114,7 +2115,7 @@ namespace {
+                                             niche_before_data = true;
+                                             non_niche_offset = nz_path.size;
+                                             assert(rv.variants.is_None());
+-                                            rv.variants = TypeRepr::VariantMode::make_Linear({ std::move(nz_path), offset, e.size() });
++                                            rv.variants = TypeRepr::VariantMode::make_Linear({ std::move(nz_path), offset - (biggest_var == 0 ? 1 : 0), e.size() });
+                                             break ;
+                                         }
+                                         else
+@@ -2710,16 +2711,9 @@ std::pair<unsigned,bool> TypeRepr::get_enum_variant(const Span& sp, const Static
+         }
+     TU_ARMA(Linear, ve) {
+         auto v = lit.slice( this->get_offset(sp, resolve, ve.field), ve.field.size).read_uint(ve.field.size);
+-        if( v < ve.offset ) {
+-            var_idx = ve.field.index;
+-            sub_has_tag = false; // TODO: is this correct?
+-            DEBUG("VariantMode::Linear - Niche #" << var_idx);
+-        }
+-        else {
+-            var_idx = v.truncate_u64() - ve.offset;
+-            sub_has_tag = true;
+-            DEBUG("VariantMode::Linear - Other #" << var_idx);
+-        }
++        var_idx = ve.variant_for(v.truncate_u64());
++        sub_has_tag = !ve.is_niche(var_idx);
++        DEBUG("VariantMode::Linear - #" << var_idx << (sub_has_tag ? "" : " (niche)"));
+         }
+     TU_ARMA(Values, ve) {
+         auto v = lit.slice( this->get_offset(sp, resolve, ve.field), ve.field.size).read_uint(ve.field.size);
+diff --git a/src/trans/target.hpp b/src/trans/target.hpp
+index 80453b0d..3aa4d266 100644
+--- a/src/trans/target.hpp
++++ b/src/trans/target.hpp
+@@ -111,6 +111,19 @@ struct TypeRepr
+         bool is_tag(unsigned var_idx) const {
+             return !uses_niche() && var_idx == field.index;
+         }
++        // Variant `i` is tag `offset + i`. In a niche (rustc's numbering) the first variant stored there gets the niche
++        // start: `offset` is one below it when the niche variant (`field.index`) is variant 0.
++        size_t niche_start() const {
++            return offset + (uses_niche() && field.index == 0 ? 1 : 0);
++        }
++        /// One past the last tag value a variant uses
++        size_t value_end() const {
++            return offset + (uses_niche() && field.index + 1 == num_variants ? num_variants - 1 : num_variants);
++        }
++        /// The variant a tag value stands for (the niche variant for every value the others don't use)
++        size_t variant_for(uint64_t v) const {
++            return (v >= offset && v - offset < num_variants) ? static_cast<size_t>(v - offset) : field.index;
++        }
+         }),
+     // Tag is a fixed set of values in a field.
+     // TODO: Encode niche in here too?
+diff --git a/src/version.cpp b/src/version.cpp
+index e631ca00..84347ef6 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,9 +13,9 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  503
++#define VERSION_SERIES  504
+ // rlibs written by an older series are refused (0 = accept all)
+-#define VERSION_SERIES_FLOOR    0
++#define VERSION_SERIES_FLOOR    504
+ 
+ #ifdef _WIN32
+ # define VERSION_GIT_ISDIRTY    1

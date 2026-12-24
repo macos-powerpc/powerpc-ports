@@ -1,0 +1,276 @@
+From c783bbc4268aaca5df564792472654866ddaac8c Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 20:00:33 +0000
+Subject: [PATCH] hir_typeck: whether a type has an auto trait is worked out
+ once, not at every place it is used in
+
+rmux-sdk 0.11.0 (port rmux) stayed in `MIR Validate`, and 0.10.0 in `Trans
+Enumerate` for an hour. A trace of the first moments has 70986 questions
+"is this type Send?" about 1152 types, `Vec<u8>` 4156 times.
+
+An auto trait holds for a type if it does for its fields, and the search
+went through the fields' types again for each field, with only the types
+above the current one remembered (to end a recursion). rmux-sdk's futures
+hold other futures and a request enum of some hundred parts in several
+places each, so every level multiplies the time.
+
+AutoTraitMemo keeps the types that were found to have the trait. An answer
+found while a type further up is still being checked rests on the assumption
+that this one has the trait too; it is dropped when that turns out wrong.
+An answer for a type without generics holds everywhere and stays, the others
+go when the outermost question is answered (the bounds in scope count).
+
+Used in both searches, StaticTraitResolve's (after type checking, the case
+above) and TraitResolution's. The latter did remember the answer for types
+without parameters, but not for others, `Pair<Pair<..>>` doubled the time
+per level as well, and it kept an answer that rested on a wrong assumption:
+
+    struct A { b: &'static B, p: *const u8 }    // not Send
+    struct B { a: &'static A }                  // so this isn't either
+
+Asked about A first, it took B for Send from then on. A method call that
+depends on it picked the wrong impl, and the check after typeck rejected
+valid code: `Cannot find an impl of ::IfSend for ::W<::B>`.
+
+On the G5, `MIR Validate` of rmux-sdk takes 2.7 seconds and `Trans
+Enumerate` 18, and the crate compiles.
+
+VERSION_SERIES 511.
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/src/hir_typeck/auto_trait_memo.hpp b/src/hir_typeck/auto_trait_memo.hpp
+new file mode 100644
+index 00000000..db01fc5a
+--- /dev/null
++++ b/src/hir_typeck/auto_trait_memo.hpp
+@@ -0,0 +1,101 @@
++/*
++ * MRustC - Rust Compiler
++ * - By John Hodge (Mutabah/thePowersGang)
++ *
++ * hir_typeck/auto_trait_memo.hpp
++ * - Types found to implement an auto trait, so the walk over a type's parts visits each only once
++ */
++#pragma once
++#include <hir/path.hpp>
++#include <hir/type.hpp>
++#include "common.hpp"
++#include "monomorph.hpp"
++#include <map>
++#include <set>
++#include <vector>
++
++class AutoTraitMemo
++{
++    typedef ::std::map< ::HIR::SimplePath, ::std::set< ::HIR::TypeRef> > set_t;
++
++    /// Types that hold in any scope
++    set_t   m_known;
++    /// Found by the running outermost query: may rest on a type that is still being checked, or on a bound in scope
++    set_t   m_current;
++    /// The entries of `m_current`, oldest first
++    ::std::vector< ::std::pair<const ::HIR::SimplePath*, const ::HIR::TypeRef*> >    m_order;
++    unsigned    m_depth = 0;
++
++    static bool contains(const set_t& set, const ::HIR::SimplePath& trait, const ::HIR::TypeRef& type) {
++        auto it = set.find(trait);
++        return it != set.end() && it->second.count(type) != 0;
++    }
++    static bool holds_anywhere(const ::HIR::TypeRef& type) {
++        return !monomorphise_type_needed(type, /*ignore_lifetimes=*/true)
++            && !visit_ty_with(type, [](const ::HIR::TypeRef& t)->bool {
++                return t.data().is_Infer() || t.data().is_ErasedType() || t.data().is_NodeType()
++                    || (t.data().is_Path() && !t.data().as_Path().path.m_data.is_Generic());
++                });
++    }
++    static bool is_ambiguous(const ::HIR::TypeRef& type) {
++        return visit_ty_with(type, [](const ::HIR::TypeRef& t)->bool {
++            return t.data().is_Infer() || (t.data().is_Generic() && t.data().as_Generic().is_placeholder());
++            });
++    }
++
++public:
++    /// One type being checked. Unless it ends up proven, what was found since is dropped again
++    class Query
++    {
++        AutoTraitMemo&  m_memo;
++        size_t  m_start;
++        bool    m_proven = false;
++    public:
++        Query(AutoTraitMemo& memo): m_memo(memo), m_start(memo.m_order.size()) {
++            m_memo.m_depth ++;
++        }
++        Query(const Query&) = delete;
++        Query& operator=(const Query&) = delete;
++        ~Query() {
++            if( !m_proven )
++                m_memo.drop_from(m_start);
++            if( -- m_memo.m_depth == 0 )
++                m_memo.commit();
++        }
++        void set_proven(const ::HIR::SimplePath& trait, const ::HIR::TypeRef& type) {
++            m_proven = true;
++            m_memo.add(trait, type);
++        }
++    };
++
++    bool is_known(const ::HIR::SimplePath& trait, const ::HIR::TypeRef& type) const {
++        return contains(m_known, trait, type) || contains(m_current, trait, type);
++    }
++
++private:
++    void add(const ::HIR::SimplePath& trait, const ::HIR::TypeRef& type) {
++        if( is_ambiguous(type) )
++            return ;
++        auto it = m_current.insert(::std::make_pair( trait, ::std::set< ::HIR::TypeRef>() )).first;
++        auto r = it->second.insert(type.clone());
++        if( r.second )
++            m_order.push_back(::std::make_pair( &it->first, &*r.first ));
++    }
++    void drop_from(size_t start) {
++        while( m_order.size() > start )
++        {
++            auto& types = m_current.at(*m_order.back().first);
++            types.erase( types.find(*m_order.back().second) );
++            m_order.pop_back();
++        }
++    }
++    void commit() {
++        for(const auto& e : m_order)
++        {
++            if( holds_anywhere(*e.second) )
++                m_known[*e.first].insert(e.second->clone());
++        }
++        m_order.clear();
++        m_current.clear();
++    }
++};
+diff --git a/src/hir_typeck/helpers.cpp b/src/hir_typeck/helpers.cpp
+index 716bcdb9..85e84f70 100644
+--- a/src/hir_typeck/helpers.cpp
++++ b/src/hir_typeck/helpers.cpp
+@@ -6,6 +6,7 @@
+  * - Typecheck helpers
+  */
+ #include "helpers.hpp"
++#include "auto_trait_memo.hpp"
+ #include <hir_conv/main_bindings.hpp>
+ #include <algorithm>
+ extern bool HIR_TraitObject_ImpliesMarker(const ::HIR::TypeData::Data_TraitObject& src, const ::HIR::GenericPath& marker);   // static.cpp
+@@ -3496,6 +3497,11 @@ bool TraitResolution::find_trait_impls_crate(const Span& sp,
+             return callback( ImplRef(&type, params_ptr, &null_assoc), ::HIR::Compare::Fuzzy );
+         }
+ 
++        static AutoTraitMemo&   memo = *new AutoTraitMemo;  // Never destroyed: its types would outlive the string table
++        if( memo.is_known(trait, type) )
++            return callback( ImplRef(&type, params_ptr, &null_assoc), ::HIR::Compare::Equal );
++        AutoTraitMemo::Query    query { memo };
++
+         const ::HIR::TraitMarkings* markings = nullptr;
+         if(const auto* e = type.data().opt_Path())
+         {
+@@ -3506,7 +3512,7 @@ bool TraitResolution::find_trait_impls_crate(const Span& sp,
+         }
+ 
+         // NOTE: `markings` is only set if there's no type params to a path type
+-        // - Cache populated after destructure
++        // - Only holds the types that don't have the trait, `memo` has the others
+         if( markings )
+         {
+             auto it = markings->auto_impls.find( trait );
+@@ -3553,6 +3559,8 @@ bool TraitResolution::find_trait_impls_crate(const Span& sp,
+                 // NOTE: Auto traits can't have items, so no associated types
+ 
+                 positive_found = true;
++                if( match == ::HIR::Compare::Equal )
++                    query.set_proven(trait, type);
+                 DEBUG("[find_trait_impls_crate] Auto Positive callback(args=" << args_mono << ")");
+                 return callback(ImplRef(mv$(ty_mono), mv$(args_mono), {}), match);
+             });
+@@ -3598,9 +3606,11 @@ bool TraitResolution::find_trait_impls_crate(const Span& sp,
+         auto cmp = this->check_auto_trait_impl_destructure(sp, trait, params_ptr, type);
+         if( cmp != ::HIR::Compare::Unequal )
+         {
+-            if( markings ) {
+-                ASSERT_BUG(sp, cmp == ::HIR::Compare::Equal, "Auto trait with no params returned a fuzzy match from destructure - " << trait << " for " << type);
+-                markings->auto_impls.insert( ::std::make_pair(trait, ::HIR::TraitMarkings::AutoMarking { {}, true }) );
++            if( cmp == ::HIR::Compare::Equal ) {
++                query.set_proven(trait, type);
++            }
++            else {
++                ASSERT_BUG(sp, !markings, "Auto trait with no params returned a fuzzy match from destructure - " << trait << " for " << type);
+             }
+             return callback( ImplRef(&type, params_ptr, &null_assoc), cmp );
+         }
+diff --git a/src/hir_typeck/static.cpp b/src/hir_typeck/static.cpp
+index 58415d34..2417d2f2 100644
+--- a/src/hir_typeck/static.cpp
++++ b/src/hir_typeck/static.cpp
+@@ -10,6 +10,7 @@
+ #include <hir/expr.hpp>
+ #include <hir_conv/main_bindings.hpp>
+ #include "impl_bounds.hpp"
++#include "auto_trait_memo.hpp"
+ 
+ namespace {
+     const HIR::GenericParams    empty_params;
+@@ -839,11 +840,16 @@ bool StaticTraitResolve::find_impl(
+ 
+     if( m_crate.get_trait_by_path(sp, trait_path).m_is_marker )
+     {
++        static AutoTraitMemo&   memo = *new AutoTraitMemo;  // Never destroyed: its types would outlive the string table
++        if( memo.is_known(trait_path, type) )
++            return found_cb( ImplRef(&type, trait_params, &null_assoc), false );
++        AutoTraitMemo::Query    query { memo };
++
+         struct H {
+             static bool find_impl__auto_trait_check(const StaticTraitResolve& self,
+                     const Span& sp, const ::HIR::SimplePath& trait_path, const ::HIR::PathParams* trait_params, const ::HIR::TypeRef& type,
+                     t_cb_find_impl found_cb,
+-                    const ::HIR::MarkerImpl& impl, bool& out_rv
++                    const ::HIR::MarkerImpl& impl, bool& out_rv, AutoTraitMemo::Query& query
+                 )
+             {
+                 DEBUG("- Auto " << (impl.is_positive ? "Pos" : "Neg")
+@@ -853,6 +859,8 @@ bool StaticTraitResolve::find_impl(
+                     return self.find_impl__check_crate_raw(sp, trait_path, trait_params, type, impl.m_params, impl.m_trait_args, impl.m_type,
+                         [&](auto impl_params, auto cmp)->bool {
+                             //rv = found_cb( ImplRef(impl_params, trait_path, impl, mv$(placeholders)), (cmp == ::HIR::Compare::Fuzzy) );
++                            if( cmp == ::HIR::Compare::Equal )
++                                query.set_proven(trait_path, type);
+                             out_rv = found_cb(ImplRef(&type, trait_params, &null_assoc), cmp == ::HIR::Compare::Fuzzy);
+                             return out_rv;
+                         });
+@@ -873,7 +881,7 @@ bool StaticTraitResolve::find_impl(
+         bool positive_type_matched = false;
+         ret = this->m_crate.find_auto_trait_impls(trait_path, type, cb_ident, [&](const auto& impl)->bool {
+             positive_type_matched |= impl.is_positive;
+-            return H::find_impl__auto_trait_check(*this, sp, trait_path, trait_params, type, found_cb, impl, rv);
++            return H::find_impl__auto_trait_check(*this, sp, trait_path, trait_params, type, found_cb, impl, rv, query);
+             });
+         if(ret)
+             return rv;
+@@ -902,6 +910,8 @@ bool StaticTraitResolve::find_impl(
+         Guard   _;
+ 
+         auto cmp = this->check_auto_trait_impl_destructure(sp, trait_path, trait_params, type);
++        if( cmp == ::HIR::Compare::Equal )
++            query.set_proven(trait_path, type);
+         if( cmp != ::HIR::Compare::Unequal )
+             return found_cb( ImplRef(&type, trait_params, &null_assoc), cmp == ::HIR::Compare::Fuzzy );
+     }
+diff --git a/src/version.cpp b/src/version.cpp
+index ad2ed399..eab332f3 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  510
++#define VERSION_SERIES  511
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

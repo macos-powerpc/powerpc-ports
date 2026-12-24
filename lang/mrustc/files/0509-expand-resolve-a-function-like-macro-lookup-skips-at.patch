@@ -1,0 +1,372 @@
+From 9296f35b9f9cb3d6a3404c9e7cc89a5714d11172 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 23 Dec 2026 18:55:33 +0000
+Subject: [PATCH] expand, resolve: a function-like macro lookup skips attribute
+ and derive macros, and vice versa
+
+hax-lib 0.3.7 (port rmux 0.11.0) never finished: mrustc and the
+hax-lib-macros plugin both slept in read(). src/proc_macros.rs:
+
+    pub use hax_lib_macros::{
+        attributes, decreases, ensures, exclude, impl_fn_decoration, include,
+        ..
+    };
+    include!(concat!(env!("OUT_DIR"), "/proc_macros_generated.rs"));
+
+hax_lib_macros::include is an attribute macro. mrustc looked `include` up
+by name only, found the import before the builtin, and sent the call's one
+token stream to a macro that takes two: the plugin waited for the second,
+the compiler for the output.
+
+rustc divides the macro namespace into two sub-namespaces, function-like
+macros and attribute-like ones (attributes and derives), and ignores
+a resolution from one when it looks a name up for the other
+(rustc_resolve/src/macros.rs, `sub_namespace_match`).  The lookups now say
+which they are for: `name!(..)`, or `#[name]` and `#[derive(name)]`. A macro
+of the other kind is passed over and the search goes on, in the textual
+scopes, the imports, the modules with their globs, and other crates.
+A `use` still imports either kind.
+
+The other direction was wrong as well.  An attribute called like a
+macro_rules macro in scope found that one and was silently left unexpanded,
+and a derive called like one stopped at a TODO.
+
+On the G5, hax-lib's command of the port build takes 4 seconds, and the
+crates that wait for it (libcrux-secrets, -traits, -sha3, -ml-kem) compile.
+
+VERSION_SERIES 509.
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+
+diff --git a/src/expand/derive.cpp b/src/expand/derive.cpp
+index f168cfed..4e9f320b 100644
+--- a/src/expand/derive.cpp
++++ b/src/expand/derive.cpp
+@@ -14,7 +14,7 @@
+ #include <parse/common.hpp>    // Parse_ModRoot_Items
+ #include <parse/ttstream.hpp>
+ #include "proc_macro.hpp"
+-#include "common.hpp"   // Expand_LookupMacro
++#include "common.hpp"   // MacroRef
+ #include "../resolve/common.hpp"   // Resolve_Lookup_Macro
+ 
+ namespace {
+@@ -2120,6 +2120,9 @@ namespace {
+                     default:
+                         break;
+                     TU_ARMA(ExternalProcMacro, pm) {
++                        if( !Resolve_MacroInSubNamespace(*pm, MacroSubNamespace::AttrLike) ) {
++                            break;
++                        }
+                         DEBUG("proc_macro " << pm->path);
+                         mac_path.push_back(pm->path.crate_name());
+                         mac_path.insert(mac_path.end(), pm->path.components().begin(), pm->path.components().end());
+@@ -2133,22 +2136,13 @@ namespace {
+         }
+         if(mac_path.empty())
+         {
+-            auto mac = Expand_LookupMacro(sp, crate, LList<const AST::Module*>(nullptr, &mod), trait_path);
+-
+-            TU_MATCH_HDRA( (mac), {)
+-            TU_ARMA(None, e) {
+-                // Leave `mac_path` empty, triggering an error in caller
+-                }
+-            TU_ARMA(ExternalProcMacro, ext_proc_mac) {
+-                mac_path.push_back(ext_proc_mac->path.crate_name());
+-                mac_path.insert(mac_path.end(), ext_proc_mac->path.components().begin(), ext_proc_mac->path.components().end());
+-                }
+-            TU_ARMA(BuiltinProcMacro, proc_mac) {
+-                TODO(sp, "Handle builtin proc macro");
+-                }
+-            TU_ARMA(MacroRules, mr_ptr) {
+-                TODO(sp, "Custom derive using macro_rules?");
+-                }
++            auto mac = Resolve_Lookup_Macro(sp, crate, mod.path(), trait_path, /*out_path=*/nullptr, /*in_use=*/false, MacroSubNamespace::AttrLike);
++            // - Otherwise, leave `mac_path` empty, triggering an error in caller
++            if( const auto* pm = mac.opt_ProcMacro() )
++            {
++                const auto& p = (*pm)->path;
++                mac_path.push_back(p.crate_name());
++                mac_path.insert(mac_path.end(), p.components().begin(), p.components().end());
+             }
+         }
+         return mac_path;
+@@ -2186,7 +2180,10 @@ static void derive_item(const Span& sp, const AST::Crate& crate, AST::Module& mo
+             if( dp ) {
+                 for(const auto& mi : reverse(mod.m_macro_imports)) {
+                     if( mi.name == trait_path.as_trivial() ) {
+-                        if( mi.ref.is_ExternalProcMacro() && mi.ref.as_ExternalProcMacro()->ty == HIR::ProcMacro::Ty::Derive ) {
++                        if( !mi.ref.is_ExternalProcMacro() || !Resolve_MacroInSubNamespace(*mi.ref.as_ExternalProcMacro(), MacroSubNamespace::AttrLike) ) {
++                            continue ;
++                        }
++                        if( mi.ref.as_ExternalProcMacro()->ty == HIR::ProcMacro::Ty::Derive ) {
+                             shadowing = mi.ref.as_ExternalProcMacro();
+                         }
+                         break;
+diff --git a/src/expand/mod.cpp b/src/expand/mod.cpp
+index 2a0dff6b..0c6be66c 100644
+--- a/src/expand/mod.cpp
++++ b/src/expand/mod.cpp
+@@ -181,6 +181,9 @@ void Expand_Attr(const ExpandState& es, const Span& sp, const ::AST::Attribute&
+         if( m.is_None() ) {
+             // Ignore and error/warn at the bottom of the function
+         }
++        else if( m.is_ExternalProcMacro() && m.as_ExternalProcMacro()->ty == HIR::ProcMacro::Ty::Derive ) {
++            // Not an attribute (at most a derive's helper attribute that is called like a derive in scope)
++        }
+         else if( const auto* proc_mac_p = m.opt_ExternalProcMacro() ) {
+             const auto* proc_mac = *proc_mac_p;
+             struct ProcMacroDecorator: public ExpandDecorator {
+@@ -368,6 +371,8 @@ bool Expand_Attrs_CfgOnly(const ExpandState& es, AST::AttributeList& attrs)
+     return !remove;
+ }
+ 
++static MacroRef lookup_macro(const Span& mi_span, const ::AST::Crate& crate, LList<const AST::Module*> modstack, const AST::Path& path, MacroSubNamespace sub_ns);
++
+ /// An attribute's name is read with any leading keyword kept as a plain element (`Parse_MetaItem`), so build the path
+ /// the way `Parse_Path` reads the written form: `crate::x` is this crate's root, `self::x`/`super::x` the module tree,
+ /// a leading `::` the crate root (2015) or an extern crate (2018+, the parser's `=name` spelling). Before, every name
+@@ -427,10 +432,15 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+     for(; ofs < elems.size(); ofs ++) {
+         p += AST::PathNode(elems[ofs]);
+     }
+-    return Expand_LookupMacro(mi_span, crate, modstack, p);
++    return lookup_macro(mi_span, crate, modstack, p, MacroSubNamespace::AttrLike);
+ }
+ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LList<const AST::Module*> modstack, const AST::Path& path)
+ {
++    return lookup_macro(mi_span, crate, modstack, path, MacroSubNamespace::Bang);
++}
++static MacroRef lookup_macro(const Span& mi_span, const ::AST::Crate& crate, LList<const AST::Module*> modstack, const AST::Path& path, MacroSubNamespace sub_ns)
++{
++    const bool see_bang_macros = (sub_ns != MacroSubNamespace::AttrLike);
+     ASSERT_BUG(mi_span, path.size() > 0, "Path should have nodes: " << path);
+ 
+     if( path.is_trivial() )
+@@ -442,7 +452,7 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+         if( path.m_class.is_Relative() && path.m_class.as_Relative().hygiene.has_mod_path()
+             && path.m_class.as_Relative().hygiene.mod_path().crate != "" )
+         {
+-            auto rv = Resolve_Lookup_Macro(mi_span, crate, modstack.m_item->path(), path, /*out_path=*/nullptr);
++            auto rv = Resolve_Lookup_Macro(mi_span, crate, modstack.m_item->path(), path, /*out_path=*/nullptr, /*in_use=*/false, sub_ns);
+             TU_MATCH_HDRA( (rv), { )
+             TU_ARMA(None, _e) {
+                 DEBUG("Not in the defining crate " << path.m_class.as_Relative().hygiene.mod_path());
+@@ -467,7 +477,7 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+             DEBUG("Searching in " << mac_mod.path());
+             for( const auto& mr : reverse(mac_mod.macros()) )
+             {
+-                if( mr.name == name )
++                if( mr.name == name && see_bang_macros )
+                 {
+                     DEBUG(mac_mod.path() << "::" << mr.name << " - Defined");
+                     return MacroRef(&*mr.data);
+@@ -481,6 +491,10 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+                 //DEBUG("- " << mri.name);
+                 if( mri.name == name )
+                 {
++                    if( mri.ref.is_ExternalProcMacro() ? !Resolve_MacroInSubNamespace(*mri.ref.as_ExternalProcMacro(), sub_ns) : !see_bang_macros ) {
++                        DEBUG("?::" << mri.name << " - Imported, not the kind looked for");
++                        continue ;
++                    }
+                     DEBUG("?::" << mri.name << " - Imported");
+                     rv = mri.ref.clone();
+                 }
+@@ -491,7 +505,7 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+             }
+         }
+         // Search compiler-provided proc macros (after locals)
+-        if(auto* pm = Expand_FindProcMacro(name))
++        if(auto* pm = see_bang_macros ? Expand_FindProcMacro(name) : nullptr)
+         {
+             DEBUG("Found builtin");
+             return MacroRef(pm);
+@@ -507,7 +521,7 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+     if( path.is_absolute() && path.m_class.as_Absolute().crate == "" && path.nodes().size() == 1 )
+     {
+         const auto& name = path.nodes()[0].name();
+-        if(auto* pm = Expand_FindProcMacro(name))
++        if(auto* pm = see_bang_macros ? Expand_FindProcMacro(name) : nullptr)
+         {
+             return MacroRef(pm);
+         }
+@@ -515,7 +529,7 @@ MacroRef Expand_LookupMacro(const Span& mi_span, const ::AST::Crate& crate, LLis
+ 
+     // Resolve the path, following use statements (if required)
+     // - Only mr_ptr matters, as proc_mac is about builtins
+-    auto rv = Resolve_Lookup_Macro(mi_span, crate, modstack.m_item->path(), path, /*out_path=*/nullptr);
++    auto rv = Resolve_Lookup_Macro(mi_span, crate, modstack.m_item->path(), path, /*out_path=*/nullptr, /*in_use=*/false, sub_ns);
+     TU_MATCH_HDRA( (rv), { )
+     TU_ARMA(None, _e)
+         return MacroRef();
+diff --git a/src/resolve/common.cpp b/src/resolve/common.cpp
+index 23b7577b..353f8f77 100644
+--- a/src/resolve/common.cpp
++++ b/src/resolve/common.cpp
+@@ -27,6 +27,11 @@
+     return os << "?";
+ }
+ 
++bool Resolve_MacroInSubNamespace(const HIR::ProcMacro& pm, MacroSubNamespace sub_ns)
++{
++    return sub_ns == MacroSubNamespace::Any || (sub_ns == MacroSubNamespace::Bang) == (pm.ty == HIR::ProcMacro::Ty::Function);
++}
++
+ namespace {
+ 
+     AST::AbsolutePath sp_to_ap(const HIR::SimplePath& sp) {
+@@ -50,17 +55,25 @@ namespace {
+         /// - bitreader 0.3.11 (fselect 0.10.3), 2015: `cfg_if::cfg_if! { .. }` with no `extern crate cfg_if;`
+         ///   -> "Unknown macro cfg_if::cfg_if"
+         bool extern_prelude;
++        /// The macros this lookup sees. One of the other kind doesn't hide the name: the search goes on.
++        MacroSubNamespace   macro_sub_ns;
+ 
+         typedef std::pair<const AST::Module*,RcString>  antirecurse_stack_ent_t;
+         std::vector< antirecurse_stack_ent_t > antirecurse_stack;
+ 
+-        ResolveState(const Span& span, const AST::Crate& crate, bool non_use_path=false):
++        ResolveState(const Span& span, const AST::Crate& crate, bool non_use_path=false, MacroSubNamespace macro_sub_ns=MacroSubNamespace::Any):
+             sp(span),
+             crate(crate),
+-            extern_prelude( crate.m_edition >= AST::Edition::Rust2018 || (non_use_path && TARGETVER_LEAST_1_29) )
++            extern_prelude( crate.m_edition >= AST::Edition::Rust2018 || (non_use_path && TARGETVER_LEAST_1_29) ),
++            macro_sub_ns(macro_sub_ns)
+         {
+         }
+ 
++        /// macro_rules macros and the compiler's own ones are all function-like
++        bool see_bang_macros() const {
++            return macro_sub_ns != MacroSubNamespace::AttrLike;
++        }
++
+         /// <summary>
+         /// Obtain a reference to the specified module
+         /// </summary>
+@@ -591,7 +604,7 @@ namespace {
+                 for(const auto& i : mod.macros())
+                 {
+                     DEBUG("> MACRO " << i.name);
+-                    if(i.name == name)
++                    if(i.name == name && see_bang_macros())
+                     {
+                         DEBUG("Found in ast (macro)");
+                         if(out_path) {
+@@ -606,6 +619,9 @@ namespace {
+                         // Skip
+                         continue ;
+                     }
++                    if( mac.ref.is_ExternalProcMacro() ? !Resolve_MacroInSubNamespace(*mac.ref.as_ExternalProcMacro(), macro_sub_ns) : !see_bang_macros() ) {
++                        continue ;
++                    }
+                     if(mac.name == name) {
+                         // TODO: What about macro re-exports a builtin?
+                         DEBUG("Found in ast (macro import) - " << mac.path);
+@@ -654,6 +670,9 @@ namespace {
+                     switch(ns)
+                     {
+                     case ResolveNamespace::Macro:
++                        if( !see_bang_macros() ) {
++                            break;
++                        }
+                         if(const auto* mac = i->data.opt_Macro()) {
+                             if( i->attrs.get("rustc_builtin_macro") ) {
+                                 auto* rv = Expand_FindProcMacro(name);
+@@ -688,6 +707,9 @@ namespace {
+ 
+                             if( e.path.m_class.is_Absolute() && e.path.m_class.as_Absolute().crate == CRATE_BUILTINS ) {
+                                 const auto& pe = e.path.m_class.as_Absolute();
++                                if( ns == ResolveNamespace::Macro && !see_bang_macros() ) {
++                                    continue;
++                                }
+                                 if( ns == ResolveNamespace::Macro ) {
+                                     if(out_path) {
+                                         out_path->crate = pe.crate;
+@@ -965,7 +987,7 @@ namespace {
+                         };
+                         if( p->path.crate_name() == CRATE_BUILTINS ) {
+                             auto v = H2::get_builtin(sp, p->path.components().back());
+-                            if( v.is_None() ) {
++                            if( v.is_None() || !see_bang_macros() ) {
+                                 break;
+                             }
+                             return v;
+@@ -978,7 +1000,7 @@ namespace {
+                                     *out_path = sp_to_ap(p->path);
+                                 }
+                                 auto v = H2::get_builtin(sp, p->path.components().back());
+-                                if( v.is_None() ) {
++                                if( v.is_None() || !see_bang_macros() ) {
+                                     break;
+                                 }
+                                 return v;
+@@ -997,10 +1019,12 @@ namespace {
+                         BUG(sp, "Recursive macro import in HIR: " << it->second.ent.as_Import().path << " pointed to " << me.path);
+                         }
+                     TU_ARMA(MacroRules, me) {
+-                        return ResolveItemRef_Macro(&*me);
++                        if( see_bang_macros() )
++                            return ResolveItemRef_Macro(&*me);
+                         }
+                     TU_ARMA(ProcMacro, me) {
+-                        return ResolveItemRef_Macro(&*me);
++                        if( Resolve_MacroInSubNamespace(*me, macro_sub_ns) )
++                            return ResolveItemRef_Macro(&*me);
+                         }
+                     }
+                 }
+@@ -1022,10 +1046,10 @@ ResolveModuleRef Resolve_Lookup_GetModule(const Span& sp, const AST::Crate& crat
+     return rs.get_module(base_path, path, ignore_last, out_path);
+ }
+ 
+-ResolveItemRef_Macro Resolve_Lookup_Macro(const Span& span, const AST::Crate& crate, const ::AST::Path& base_path, ::AST::Path path, ::AST::AbsolutePath* out_path, bool in_use)
++ResolveItemRef_Macro Resolve_Lookup_Macro(const Span& span, const AST::Crate& crate, const ::AST::Path& base_path, ::AST::Path path, ::AST::AbsolutePath* out_path, bool in_use, MacroSubNamespace sub_ns)
+ {
+     TRACE_FUNCTION_F("path=" << path << " in " << base_path);
+-    ResolveState    rs(span, crate, /*non_use_path=*/!in_use);
++    ResolveState    rs(span, crate, /*non_use_path=*/!in_use, sub_ns);
+ 
+     const auto& item_name = path.nodes().back().name();
+     auto mod = rs.get_module(base_path, path, true, out_path);
+diff --git a/src/resolve/common.hpp b/src/resolve/common.hpp
+index 1d276748..6e4de003 100644
+--- a/src/resolve/common.hpp
++++ b/src/resolve/common.hpp
+@@ -67,6 +67,15 @@ enum class ResolveNamespace
+     Value,
+     Macro,
+ };
++/// Which macros a lookup in the macro namespace sees (rustc's `sub_namespace_match`): `name!(..)` skips attribute and
++/// derive macros, `#[name]`/`#[derive(name)]` skip function-like ones. A `use` imports either.
++enum class MacroSubNamespace
++{
++    Any,
++    Bang,
++    AttrLike,
++};
++extern bool Resolve_MacroInSubNamespace(const HIR::ProcMacro& pm, MacroSubNamespace sub_ns);
+ extern ::std::ostream& operator<<(::std::ostream& os, ResolveNamespace ns);
+ 
+ /// <summary>
+@@ -80,6 +89,6 @@ extern ::std::ostream& operator<<(::std::ostream& os, ResolveNamespace ns);
+ /// <param name="out_path"></param>
+ /// <returns></returns>
+ extern ResolveModuleRef Resolve_Lookup_GetModule(const Span& span, const AST::Crate& crate, const ::AST::Path& base_path, ::AST::Path path, bool ignore_last, ::AST::AbsolutePath* out_path);
+-extern ResolveItemRef_Macro Resolve_Lookup_Macro(const Span& span, const AST::Crate& crate, const ::AST::Path& base_path, ::AST::Path path, ::AST::AbsolutePath* out_path, bool in_use=false);
++extern ResolveItemRef_Macro Resolve_Lookup_Macro(const Span& span, const AST::Crate& crate, const ::AST::Path& base_path, ::AST::Path path, ::AST::AbsolutePath* out_path, bool in_use=false, MacroSubNamespace sub_ns=MacroSubNamespace::Any);
+ // Returns the module that contains the provided name
+ extern ResolveModuleRef Resolve_Lookup_GetModuleForName(const Span& sp, const AST::Crate& crate, const ::AST::Path& base_path, const ::AST::Path& path, ResolveNamespace ns, ::AST::AbsolutePath* out_path);
+diff --git a/src/version.cpp b/src/version.cpp
+index 5b4ce8ec..fcffcb79 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  508
++#define VERSION_SERIES  509
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 
