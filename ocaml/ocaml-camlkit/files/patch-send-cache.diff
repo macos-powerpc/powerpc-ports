@@ -1,0 +1,237 @@
+--- CHANGES.md
++++ CHANGES.md
+@@ -1,5 +1,8 @@
+ ## dev
+ 
++* Message sends reuse their prepared libffi call and selector instead of
++  building them on every send. On 32-bit platforms, methods that the receiver's
++  class does not implement get their type from `methodSignatureForSelector:`.
+ * Global NSString constants hold the value the system exports, read with
+   `string_constant`, instead of an NSString of the constant's name. The two
+   differ for most AppKit and Foundation constants, e.g. `NSFontAttributeName`
+--- runtime/abi.ml
++++ runtime/abi.ml
+@@ -133,15 +133,61 @@
+   if is_null cls then None
+   else encoding_of_method (C.Functions.Class.get_instance_method cls cmd)
+ 
+-(** Corrects the type of a message sent to [self]. *)
+-let adapt ~self ~cmd fn =
+-  if (not ilp32) || is_null self || not (sensitive fn) then fn
++let send_signature =
++  Foreign.foreign "objc_msgSend" (id @-> _SEL @-> _SEL @-> returning id)
++
++let send_cstring =
++  Foreign.foreign "objc_msgSend" (id @-> _SEL @-> returning string_opt)
++
++let send_count = Foreign.foreign "objc_msgSend" (id @-> _SEL @-> returning ulong)
++
++let send_index_cstring =
++  Foreign.foreign "objc_msgSend"
++    (id @-> _SEL @-> ulong @-> returning string_opt)
++
++(** The method type encoding built from the [NSMethodSignature] that [self]
++    reports for [cmd]. This covers objects that forward messages their class
++    does not implement, such as proxies. *)
++let signature_encoding ~self ~cmd =
++  let sel = C.Functions.Sel.register_name in
++  let signature = send_signature self (sel "methodSignatureForSelector:") cmd in
++  if is_null signature then None
++  else
++    match send_cstring signature (sel "methodReturnType") with
++    | None -> None
++    | Some ret ->
++        let n =
++          Unsigned.ULong.to_int
++            (send_count signature (sel "numberOfArguments"))
++        in
++        let args =
++          List.init n (fun i ->
++              send_index_cstring signature
++                (sel "getArgumentTypeAtIndex:")
++                (Unsigned.ULong.of_int i))
++        in
++        if List.exists Option.is_none args then None
++        else Some (String.concat "" (ret :: List.map Option.get args))
++
++(** Corrects the type of a message sent to [self], and says whether the result
++    holds for every instance of the receiver's class. It does not when the
++    type comes from a forwarding object or could not be found, in which case
++    the LP64 type is returned unchanged. *)
++let adapt_checked ~self ~cmd fn =
++  if (not ilp32) || not (sensitive fn) then (fn, true)
++  else if is_null self then (fn, false)
+   else
+     match
+       instance_method_encoding (C.Functions.Object.get_class self) cmd
+     with
+-    | Some enc -> adapt_to_encoding enc fn
+-    | None -> fn
++    | Some enc -> (adapt_to_encoding enc fn, true)
++    | None -> (
++        match signature_encoding ~self ~cmd with
++        | Some enc -> (adapt_to_encoding enc fn, false)
++        | None -> (fn, false))
++
++(** Corrects the type of a message sent to [self]. *)
++let adapt ~self ~cmd fn = fst (adapt_checked ~self ~cmd fn)
+ 
+ (** Corrects the type of a call through the method [m]. *)
+ let adapt_method m fn =
+--- runtime/runtime.ml
++++ runtime/runtime.ml
+@@ -60,7 +60,22 @@
+ (** Registers a method with the Objective-C runtime system, maps the method name
+     to a selector, and returns the selector value. If the method name has
+     already been registered, this function simply returns the selector. *)
+-let selector = Sel.register_name
++module String_map = Map.Make (String)
++
++let selectors = Atomic.make String_map.empty
++
++let rec remember_selector name sel =
++  let m = Atomic.get selectors in
++  if not (Atomic.compare_and_set selectors m (String_map.add name sel m)) then
++    remember_selector name sel
++
++let selector name =
++  match String_map.find_opt name (Atomic.get selectors) with
++  | Some sel -> sel
++  | None ->
++      let sel = Sel.register_name name in
++      remember_selector name sel;
++      sel
+ 
+ (** Returns the selector name as string. *)
+ let string_of_selector = Sel.get_name
+@@ -97,6 +112,79 @@
+       allocate t d
+   end
+ 
++  (* Prepared calls, keyed by send kind, selector, the receiver's class when
++     the type depends on it, and the caller's type. Types match when built from
++     the same primitives and the same struct and view values. *)
++  module Send_cache = struct
++    type entry = Entry : 'a fn * Obj.t -> entry
++
++    module Key = struct
++      type t = int * nativeint * nativeint
++
++      let compare = Stdlib.compare
++    end
++
++    module M = Map.Make (Key)
++
++    let table = Atomic.make M.empty
++    let max_types_per_key = 8
++
++    let rec same_typ : type a b. a typ -> b typ -> bool =
++     fun a b ->
++      match (a, b) with
++      | Ctypes_static.Void, Ctypes_static.Void -> true
++      | Ctypes_static.Primitive p, Ctypes_static.Primitive q ->
++          Obj.repr p == Obj.repr q
++      | Ctypes_static.Pointer a, Ctypes_static.Pointer b -> same_typ a b
++      | Ctypes_static.Struct s, Ctypes_static.Struct t ->
++          Obj.repr s == Obj.repr t
++      | Ctypes_static.Union s, Ctypes_static.Union t -> Obj.repr s == Obj.repr t
++      | Ctypes_static.View v, Ctypes_static.View w -> Obj.repr v == Obj.repr w
++      | Ctypes_static.Array (a, n), Ctypes_static.Array (b, m) ->
++          n = m && same_typ a b
++      | _ -> Obj.repr a == Obj.repr b
++
++    let rec same_fn : type a b. a fn -> b fn -> bool =
++     fun f g ->
++      match (f, g) with
++      | Ctypes_static.Returns a, Ctypes_static.Returns b -> same_typ a b
++      | Ctypes_static.Function (a, f), Ctypes_static.Function (b, g) ->
++          same_typ a b && same_fn f g
++      | _ -> false
++
++    let find key fn =
++      match M.find_opt key (Atomic.get table) with
++      | None -> None
++      | Some entries ->
++          List.find_map
++            (fun (Entry (fn', f)) ->
++              if same_fn fn fn' then Some (Obj.obj f) else None)
++            entries
++
++    let rec add key fn f =
++      let m = Atomic.get table in
++      let entries = Option.value ~default:[] (M.find_opt key m) in
++      if List.length entries < max_types_per_key then
++        let m' = M.add key (Entry (fn, Obj.repr f) :: entries) m in
++        if not (Atomic.compare_and_set table m m') then add key fn f
++  end
++
++  (* [kind] separates the entry points: the cached value's type depends on it. *)
++  let prepared kind ~self ~cmd typ build =
++    let cls =
++      if Abi.ilp32 && Abi.sensitive typ && not (is_null self) then
++        raw_address_of_ptr (to_voidp (Object.get_class self))
++      else 0n
++    in
++    let key = (kind, raw_address_of_ptr (to_voidp cmd), cls) in
++    match Send_cache.find key typ with
++    | Some f -> f
++    | None ->
++        let typ', cacheable = Abi.adapt_checked ~self ~cmd typ in
++        let f = build typ' in
++        if cacheable then Send_cache.add key typ f;
++        f
++
+   (** The C type of [CGFloat]: [double], or [float] on 32-bit platforms. *)
+   let cgfloat = Abi.cgfloat
+ 
+@@ -112,21 +200,24 @@
+ 
+   (** Sends a message with a simple return value to an instance of a class. *)
+   let msg_send ~self ~cmd ~typ =
+-    foreign "objc_msgSend" (id @-> _SEL @-> Abi.adapt ~self ~cmd typ) self cmd
++    (prepared 0 ~self ~cmd typ (fun t ->
++         foreign "objc_msgSend" (id @-> _SEL @-> t)))
++      self cmd
+ 
+   (** Sends a message with a simple return value to an instance of a class. *)
+   let msg_send' ?(release_runtime_lock = false) ~self ~typ cmd =
+     let cmd = selector cmd in
+-    foreign ~release_runtime_lock "objc_msgSend"
+-      (id @-> _SEL @-> Abi.adapt ~self ~cmd typ)
++    let kind = if release_runtime_lock then 1 else 0 in
++    (prepared kind ~self ~cmd typ (fun t ->
++         foreign ~release_runtime_lock "objc_msgSend" (id @-> _SEL @-> t)))
+       self cmd
+ 
+   (** Sends a message with a simple return value to the superclass of an
+       instance of a class. *)
+   let msg_send_super ~self ~cmd ~typ =
+-    let typ = Abi.adapt ~self ~cmd typ in
+     match Platform.current with
+     | GNUStep ->
++        let typ = Abi.adapt ~self ~cmd typ in
+         let self_class = Object.get_class self in
+         let imp =
+           C.Functions.Class.get_method_implementation
+@@ -137,8 +228,8 @@
+         imp_fun self cmd
+     | _ ->
+         let objc_super = Objc_super.make self in
+-        foreign "objc_msgSendSuper"
+-          (ptr Objc_super.t @-> _SEL @-> typ)
++        (prepared 3 ~self ~cmd typ (fun t ->
++             foreign "objc_msgSendSuper" (ptr Objc_super.t @-> _SEL @-> t)))
+           objc_super cmd
+ 
+   (** Shortcut for type [void @-> id] *)
+@@ -151,8 +242,8 @@
+       class. *)
+   let msg_send_stret ~self ~cmd ~typ ~return_type =
+     let stret () =
+-      foreign "objc_msgSend_stret"
+-        (id @-> _SEL @-> Abi.adapt ~self ~cmd typ)
++      (prepared 2 ~self ~cmd typ (fun t ->
++           foreign "objc_msgSend_stret" (id @-> _SEL @-> t)))
+         self cmd
+     in
+     match Arch.current with
