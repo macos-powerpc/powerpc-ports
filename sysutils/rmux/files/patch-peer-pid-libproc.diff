@@ -1,0 +1,248 @@
+rmux: identify local peers without LOCAL_PEEREPID on macOS < 10.8
+
+tokio's UnixStream::peer_cred() asks for LOCAL_PEEREPID on macOS and fails
+with EOPNOTSUPP on 10.6, so the client refused its own daemon and the daemon
+dropped every client.
+
+The uid comes from getpeereid(). The server keys its clients by pid, so that
+is looked up through libproc: PROC_PIDFDSOCKETINFO names the peer socket, and
+the process of that user which has it open is the peer. A client that runs
+under another uid is only found when the daemon runs as root.
+
+--- a/crates/rmux-bootstrap/src/startup_unix.rs
++++ b/crates/rmux-bootstrap/src/startup_unix.rs
+@@ -530,14 +530,11 @@
+     expected_uid: u32,
+     socket_path: &Path,
+ ) -> Result<(), StartupError> {
+-    let credentials = stream
+-        .peer_cred()
+-        .map_err(|error| StartupError::Filesystem {
+-            operation: "read daemon peer credentials",
+-            path: socket_path.to_path_buf(),
+-            source: error,
+-        })?;
+-    let actual_uid = credentials.uid();
++    let actual_uid = peer_uid(stream).map_err(|error| StartupError::Filesystem {
++        operation: "read daemon peer credentials",
++        path: socket_path.to_path_buf(),
++        source: error,
++    })?;
+     if actual_uid == expected_uid {
+         Ok(())
+     } else {
+@@ -549,6 +546,19 @@
+     }
+ }
+ 
++// `peer_cred` also asks for the peer pid, which needs macOS 10.8.
++#[cfg(target_os = "macos")]
++fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
++    use std::os::fd::AsRawFd as _;
++
++    rmux_os::peer::peer_uid(stream.as_raw_fd())
++}
++
++#[cfg(not(target_os = "macos"))]
++fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
++    Ok(stream.peer_cred()?.uid())
++}
++
+ async fn wait_for_daemon(
+     socket_path: &Path,
+     owner_uid: u32,
+--- a/crates/rmux-ipc/src/stream.rs
++++ b/crates/rmux-ipc/src/stream.rs
+@@ -168,13 +168,22 @@
+ #[cfg(unix)]
+ impl PeerIdentity {
+     pub(crate) fn from_unix_stream(stream: &LocalStream) -> io::Result<Self> {
+-        let credentials = stream.peer_cred()?;
+-        let pid = credentials
+-            .pid()
+-            .ok_or_else(|| io::Error::other("unix peer credentials did not include a pid"))?;
+-        let uid = credentials.uid();
+-        let pid = u32::try_from(pid)
+-            .map_err(|_| io::Error::other(format!("invalid unix peer pid {pid}")))?;
++        let (pid, uid) = match stream.peer_cred() {
++            Ok(credentials) => {
++                let pid = credentials.pid().ok_or_else(|| {
++                    io::Error::other("unix peer credentials did not include a pid")
++                })?;
++                let pid = u32::try_from(pid)
++                    .map_err(|_| io::Error::other(format!("invalid unix peer pid {pid}")))?;
++                (pid, credentials.uid())
++            }
++            #[cfg(target_os = "macos")]
++            Err(error) if error.raw_os_error() == Some(libc::EOPNOTSUPP) => {
++                let uid = rmux_os::peer::peer_uid(stream.as_raw_fd())?;
++                (rmux_os::peer::peer_pid(stream.as_raw_fd(), uid)?, uid)
++            }
++            Err(error) => return Err(error),
++        };
+         Ok(Self {
+             pid,
+             uid,
+--- a/crates/rmux-os/src/lib.rs
++++ b/crates/rmux-os/src/lib.rs
+@@ -14,6 +14,8 @@
+ pub mod identity;
+ pub mod memory;
+ pub mod path;
++#[cfg(target_os = "macos")]
++pub mod peer;
+ #[cfg(windows)]
+ pub mod pipe;
+ pub mod process;
+--- /dev/null
++++ b/crates/rmux-os/src/peer.rs
+@@ -0,0 +1,149 @@
++//! Peer identity of a connected Unix socket on macOS.
++//!
++//! `LOCAL_PEERPID` and `LOCAL_PEEREPID` need macOS 10.8. Older releases still
++//! tell which socket is the peer, so its owner is looked up through libproc.
++
++use std::io;
++use std::mem::size_of;
++use std::os::fd::RawFd;
++
++const PROC_UID_ONLY: u32 = 4;
++const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
++const SOCKINFO_UN: u32 = 3;
++
++// `struct socket_fdinfo` of macOS 10.6 and later, the same on every architecture.
++const SOCKET_FDINFO_SIZE: usize = 792;
++const SOI_SO: usize = 160;
++const SOI_KIND: usize = 256;
++const UNSI_CONN_SO: usize = 264;
++
++/// Returns the effective user id of the peer of `socket`.
++pub fn peer_uid(socket: RawFd) -> io::Result<u32> {
++    let mut uid: libc::uid_t = 0;
++    let mut gid: libc::gid_t = 0;
++    let result = unsafe {
++        // SAFETY: both pointers are writable for the duration of the call.
++        libc::getpeereid(socket, &mut uid, &mut gid)
++    };
++    if result == 0 {
++        Ok(uid)
++    } else {
++        Err(io::Error::last_os_error())
++    }
++}
++
++/// Returns the id of a process of user `uid` that holds the peer of `socket`.
++///
++/// Only root can inspect the processes of another user.
++pub fn peer_pid(socket: RawFd, uid: u32) -> io::Result<u32> {
++    let own_pid =
++        i32::try_from(std::process::id()).map_err(|_| io::Error::other("invalid process id"))?;
++    let (_, peer) = unix_socket_handles(own_pid, socket)?
++        .ok_or_else(|| io::Error::other("cannot inspect the local socket"))?;
++    if peer == 0 {
++        return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
++    }
++    // Newest processes come first; a forked copy must not hide the owner.
++    for pid in user_processes(uid)?.into_iter().rev() {
++        for descriptor in open_sockets(pid) {
++            if let Ok(Some((own, _))) = unix_socket_handles(pid, descriptor) {
++                if own == peer {
++                    return u32::try_from(pid)
++                        .map_err(|_| io::Error::other("invalid peer process id"));
++                }
++            }
++        }
++    }
++    Err(io::Error::new(
++        io::ErrorKind::NotFound,
++        "no process holds the peer socket",
++    ))
++}
++
++/// Kernel handles of a Unix socket and of the socket connected to it.
++fn unix_socket_handles(pid: i32, descriptor: RawFd) -> io::Result<Option<(u64, u64)>> {
++    let mut info = [0_u8; SOCKET_FDINFO_SIZE];
++    let read = unsafe {
++        // SAFETY: `info` is writable for the size passed to the query.
++        libc::proc_pidfdinfo(
++            pid,
++            descriptor,
++            PROC_PIDFDSOCKETINFO,
++            info.as_mut_ptr().cast(),
++            SOCKET_FDINFO_SIZE as libc::c_int,
++        )
++    };
++    if read <= 0 {
++        return Err(io::Error::last_os_error());
++    }
++    if read as usize != SOCKET_FDINFO_SIZE {
++        return Err(io::Error::other("unexpected socket information size"));
++    }
++    let word = |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
++    let handle = |at: usize| {
++        let mut bytes = [0_u8; 8];
++        bytes.copy_from_slice(&info[at..at + 8]);
++        u64::from_ne_bytes(bytes)
++    };
++    Ok((word(SOI_KIND) == SOCKINFO_UN).then(|| (handle(SOI_SO), handle(UNSI_CONN_SO))))
++}
++
++fn user_processes(uid: u32) -> io::Result<Vec<i32>> {
++    let required = unsafe {
++        // SAFETY: a null buffer asks for the required size in bytes.
++        libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0)
++    };
++    if required <= 0 {
++        return Err(io::Error::last_os_error());
++    }
++    let mut pids = vec![0_i32; required as usize / size_of::<i32>() + 32];
++    let listed = unsafe {
++        // SAFETY: `pids` is writable for the size passed to the query.
++        libc::proc_listpids(
++            PROC_UID_ONLY,
++            uid,
++            pids.as_mut_ptr().cast(),
++            (pids.len() * size_of::<i32>()) as libc::c_int,
++        )
++    };
++    if listed <= 0 {
++        return Err(io::Error::last_os_error());
++    }
++    pids.truncate(listed as usize / size_of::<i32>());
++    pids.retain(|pid| *pid > 0);
++    Ok(pids)
++}
++
++fn open_sockets(pid: i32) -> Vec<RawFd> {
++    let required = unsafe {
++        // SAFETY: a null buffer asks for the required size in bytes.
++        libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0)
++    };
++    if required <= 0 {
++        return Vec::new();
++    }
++    let entry = size_of::<libc::proc_fdinfo>();
++    let mut entries = Vec::<libc::proc_fdinfo>::with_capacity(required as usize / entry + 32);
++    let listed = unsafe {
++        // SAFETY: the spare capacity is writable for the size passed.
++        libc::proc_pidinfo(
++            pid,
++            libc::PROC_PIDLISTFDS,
++            0,
++            entries.as_mut_ptr().cast(),
++            (entries.capacity() * entry) as libc::c_int,
++        )
++    };
++    if listed <= 0 {
++        return Vec::new();
++    }
++    unsafe {
++        // SAFETY: the kernel initialized `listed` bytes of the allocation.
++        entries.set_len(listed as usize / entry);
++    }
++    entries
++        .iter()
++        .filter(|entry| entry.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
++        .map(|entry| entry.proc_fd)
++        .collect()
++}
