@@ -1,0 +1,273 @@
+From 1a1a3857f9b8bfe65ce3479e179a0b56828f0649 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Sun, 27 Dec 2026 08:22:55 +0000
+Subject: [PATCH 521/521] macro_rules: an arm that fails on its lookahead's
+ choices is matched by search
+
+    macro_rules! list {
+        ( $( #[a] #[b] item $i:ident; )* #[a] #[b] last $l:ident; ) => { .. }
+    }
+    BUG: src/macro_rules/parse.cpp:1050: TODO: macro_pattern_to_simple_inner -
+    Entry and skip patterns share an entry (max extend 2), ambigious
+
+    macro_rules! nested {
+        ( $( x $( #[a] #[b] item $i:ident; )* )? #[a] #[b] last $l:ident; ) => { .. }
+    }
+    nested!(x #[a] #[b] last z;);
+    BUG: src/macro_rules/eval.cpp:2613: TODO: Macro_InvokeRules_MatchPattern -
+    No arm matched - (11, 14)
+
+No crate yet: found while testing the previous two commits. A matcher is
+compiled to a program whose `If` entries decide, on a lookahead of at most
+three tokens, whether to enter a group, repeat it or go on. When a loop and
+what follows it agree for longer, the macro was refused where it is defined,
+or, when what follows is outside the loop's group, the loop was entered and
+the arm failed. rustc's matcher (mbe/macro_parser.rs) follows every
+alternative at once.
+
+An arm that fails is now matched again by search: every `If` is tried both
+ways, the lookahead's choice first, and a decision reached a second time at
+the same input position is not tried again (what is left to match depends
+on the two positions only). After a loop's separator another iteration has
+to follow, so the entry check is no choice there. The search gives what the
+first pass gives, the outcome of each `If` and the fragment lengths, and the
+captures are made from that as before. It runs only for an arm that has
+failed after a choice and while no earlier arm has matched: an arm that
+matches today is matched the same way, and no rlib changes.
+
+At the definition, the loop is taken first where the lookahead cannot tell,
+and the search tries the other way.
+
+VERSION_SERIES 521.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/src/macro_rules/eval.cpp b/src/macro_rules/eval.cpp
+index f74cd694..0e345db6 100644
+--- a/src/macro_rules/eval.cpp
++++ b/src/macro_rules/eval.cpp
+@@ -12,6 +12,7 @@
+ #include <parse/common.hpp>
+ #include <limits.h>
+ #include <map>
++#include <set>
+ #include "pattern_checks.hpp"
+ #include <parse/interpolated_fragment.hpp>
+ #include <ast/expr.hpp>
+@@ -2503,6 +2504,129 @@ namespace
+     }
+ }
+ 
++namespace {
++    /// Does the input ahead match an `If` entry's lookahead?
++    template<typename IfT>
++    bool check_lookahead(const TokenStreamRO& lex, const IfT& e)
++    {
++        auto lc = lex.clone();
++        for(const auto& check : e.ents)
++        {
++            if( check.ty != MacroPatEnt::PAT_TOKEN ) {
++                if( !consume_from_frag(lc, check.ty) )
++                    return false;
++            }
++            else
++            {
++                if( lc.next_tok() != check.tok )
++                    return false;
++                if( lc.next_tok() != TOK_EOF )
++                    lc.consume();
++            }
++        }
++        return true;
++    }
++
++    /// Match one arm by search: every `If` is tried both ways, the lookahead's choice first.
++    ///
++    /// The lookahead of an `If` is a bounded prefix of what the group it guards (and what follows the group) can start
++    /// with. When two alternatives agree for longer than that, the choice is a guess, and the arm fails on input that
++    /// rustc's matcher (rustc_expand mbe/macro_parser.rs, which follows every alternative at once) takes: ctor 1.0.13
++    /// features.rs `__parse_feature_input` has two optional groups in a row that both start `#[doc =` and differ in
++    /// the string that follows. Whether the rest of the pattern matches the rest of the input depends only on the
++    /// position in each, so a decision reached a second time is not tried again.
++    ///
++    /// Returns the outcome of each `If` in the order met (what `MacroPatternStream` replays) and the fragment lengths.
++    bool match_arm_search(const ::std::vector<SimplePatEnt>& pattern, const TokenTree& input, ::std::vector<bool>& history, ::std::vector<size_t>& frag_lens)
++    {
++        struct Resume {
++            size_t  pc;
++            TokenStreamRO   lex;
++            size_t  n_hist;
++            size_t  n_frag;
++            int cond;   // Outcome of the `If` this continues from (-1: the start)
++        };
++        ::std::vector<Resume>   todo;
++        ::std::set< ::std::pair<size_t, size_t> >   seen;
++        todo.push_back(Resume { 0, TokenStreamRO(input), 0, 0, -1 });
++        while( !todo.empty() )
++        {
++            auto r = ::std::move(todo.back());
++            todo.pop_back();
++            history.resize(r.n_hist);
++            frag_lens.resize(r.n_frag);
++            if( r.cond >= 0 )
++                history.push_back(r.cond != 0);
++            auto& lex = r.lex;
++            size_t pc = r.pc;
++            for(;;)
++            {
++                if( pc == pattern.size() )
++                {
++                    if( lex.next() == TOK_EOF )
++                        return true;
++                    break;
++                }
++                const auto& pat = pattern[pc];
++                if( const auto* e = pat.opt_If() )
++                {
++                    if( !seen.insert(::std::make_pair(pc, lex.position() * 2 + (lex.has_faked_next() ? 1 : 0))).second )
++                        break;
++                    bool taken = (check_lookahead(lex, *e) == e->is_equal);
++                    todo.push_back(Resume { (taken ? pc + 1 : e->jump_target), lex.clone(), history.size(), frag_lens.size(), (taken ? 0 : 1) });
++                    history.push_back(taken);
++                    pc = (taken ? e->jump_target : pc + 1);
++                }
++                else if( const auto* e = pat.opt_Jump() )
++                {
++                    pc = e->jump_target;
++                }
++                else if( const auto* e = pat.opt_ExpectTok() )
++                {
++                    if( lex.next_tok() != *e )
++                        break;
++                    lex.consume();
++                    pc ++;
++                    // A loop's separator (the token, then the jump back to the loop's entry check): another iteration
++                    // has to follow, so the entry check is not a choice here
++                    if( pc < pattern.size() && pattern[pc].is_Jump() && pattern[pc].as_Jump().jump_target < pc )
++                    {
++                        size_t post_loop = pc + 1;
++                        pc = pattern[pc].as_Jump().jump_target;
++                        while( pc < pattern.size() && pattern[pc].is_If() )
++                        {
++                            const auto& ie = pattern[pc].as_If();
++                            if( ie.jump_target == post_loop ) {
++                                history.push_back(false);
++                                pc ++;
++                            }
++                            else {
++                                history.push_back(true);
++                                pc = ie.jump_target;
++                                break;
++                            }
++                        }
++                    }
++                }
++                else if( const auto* e = pat.opt_ExpectPat() )
++                {
++                    size_t start = lex.position() - (lex.has_faked_next() ? 1 : 0);
++                    if( !consume_from_frag(lex, e->type) )
++                        break;
++                    frag_lens.push_back( lex.position() - start );
++                    pc ++;
++                }
++                else
++                {
++                    // Loop bookkeeping, done by the replay
++                    pc ++;
++                }
++            }
++        }
++        return false;
++    }
++}
++
+ unsigned int Macro_InvokeRules_MatchPattern(const Span& sp, const MacroRules& rules, TokenTree input, const AST::Crate& crate, AST::Module& mod,  ParameterMappings& bound_tts)
+ {
+     TRACE_FUNCTION_F(rules.m_rules.size() << " options");
+@@ -2518,6 +2642,7 @@ unsigned int Macro_InvokeRules_MatchPattern(const Span& sp, const MacroRules& ru
+         ::std::vector<size_t>   frag_lens;
+ 
+         bool fail = false;
++        bool had_choice = false;
+         for(;;)
+         {
+             const auto pos = arm_stream.cur_pos();
+@@ -2534,29 +2659,8 @@ unsigned int Macro_InvokeRules_MatchPattern(const Span& sp, const MacroRules& ru
+             }
+             else if( const auto* e = pat.opt_If() )
+             {
+-                auto lc = lex.clone();
+-                bool rv = true;
+-                for(const auto& check : e->ents)
+-                {
+-                    if( check.ty != MacroPatEnt::PAT_TOKEN ) {
+-                        if( !consume_from_frag(lc, check.ty)  )
+-                        {
+-                            rv = false;
+-                            break;
+-                        }
+-                    }
+-                    else
+-                    {
+-                        if( lc.next_tok() != check.tok )
+-                        {
+-                            rv = false;
+-                            break;
+-                        }
+-                        if( lc.next_tok() != TOK_EOF )
+-                            lc.consume();
+-                    }
+-                }
+-                if( rv == e->is_equal )
++                had_choice = true;
++                if( check_lookahead(lex, *e) == e->is_equal )
+                 {
+                     DEBUG("- Succeeded");
+                     arm_stream.if_succeeded();
+@@ -2602,6 +2706,15 @@ unsigned int Macro_InvokeRules_MatchPattern(const Span& sp, const MacroRules& ru
+         else
+         {
+             DEBUG(i << " FAILED");
++            // The lookahead's choices were not the only ones (only the first matching arm is used)
++            ::std::vector<bool> history;
++            if( had_choice && matches.empty() && match_arm_search(rules.m_rules[i].m_pattern, input, history, frag_lens) )
++            {
++                DEBUG(i << " MATCHED by search");
++                matches.push_back( ::std::make_pair(i, mv$(history)) );
++                match_frag_lens.push_back( mv$(frag_lens) );
++                continue ;
++            }
+             fail_pos.push_back( std::make_pair(lex.position(), lex.next()) );
+         }
+     }
+diff --git a/src/macro_rules/parse.cpp b/src/macro_rules/parse.cpp
+index 3a03d9d1..f95e0cb6 100644
+--- a/src/macro_rules/parse.cpp
++++ b/src/macro_rules/parse.cpp
+@@ -1047,7 +1047,11 @@ namespace {
+                             skip_conds.erase(s_it);
+                             continue;
+                         }
+-                        TODO(ent.sp, "Entry and skip patterns share an entry (max extend " << MAX_CONDITION_ADD << "), ambigious - " << *e_it);
++                        // The lookahead does not tell them apart: take the loop. The arm matcher tries the other way when
++                        // that fails (eval.cpp match_arm_search)
++                        DEBUG("Entry and skip patterns share " << *e_it << " (max extend " << MAX_CONDITION_ADD << "), take the loop");
++                        skip_conds.erase(s_it);
++                        continue;
+                     }
+                 }
+                 if( ambiguous )
+diff --git a/src/version.cpp b/src/version.cpp
+index 878e313e..5c33b1a5 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  520
++#define VERSION_SERIES  521
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 

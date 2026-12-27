@@ -1,0 +1,289 @@
+From ddc845de438c36b0e5158f4379745fb4424bab7a Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Sun, 27 Dec 2026 08:07:18 +0000
+Subject: [PATCH 518/521] expand: a type is sent to a proc macro with the parentheses
+ the source has
+
+    #[napi]
+    impl AsyncEntry {
+        pub fn set_secret(&self, secret: &[u8]) { .. }
+    }
+    error:0: Failed to find an impl of ::"napi"::bindgen_runtime::js_values::FromNapiRef for [u8]
+
+keyring-node 2.1.3 src/async_entry.rs:19 (napi-derive 3.6.12).  An item is
+sent to a proc macro as tokens made from the AST.  Every reference and raw
+pointer type went out as `&( T )`, every trait object as `( dyn A )`: syn
+reads those as `Type::Paren`.  napi-derive-backend looks for `Type::Slice`
+under `Type::Reference` to take a typed array, did not find it and wrote the
+code for a `#[napi]` class.  rustc hands over the tokens of the source.
+
+Parentheses are sent only where the grammar needs them: around a type with
+a `+` (`dyn A + B`, `impl A + B`) after `&`, `*const`, `*mut`, as the return
+type of a function pointer or of `Fn(..) -> T`, and in a forwarded `$t:ty`
+(its invisible group comes back flattened).
+
+In the same code:
+- a function pointer type is sent token by token, not printed and lexed
+  again, so the types inside it follow the same rule;
+- `Fn(A)` is sent as written, not as `Fn(A,) -> ()`;
+- types in a function body (the AST printer, whose text is lexed again):
+  a trait object has its `dyn` and no parentheses, `?Trait` its `?`.
+
+VERSION_SERIES 518.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+
+diff --git a/src/ast/types.cpp b/src/ast/types.cpp
+index 601c2395..2e906936 100644
+--- a/src/ast/types.cpp
++++ b/src/ast/types.cpp
+@@ -260,6 +260,29 @@ Ordering TypeRef::ord(const TypeRef& x) const
+     return os << coretype_name(ct);
+ }
+ 
++namespace {
++    // A type with a `+` in it is written in parentheses where the grammar takes a type without bounds
++    void print_type_no_bounds(::std::ostream& os, const TypeRef& ty, bool is_debug)
++    {
++        bool wrap = false;
++        if( const auto* te = ty.m_data.opt_TraitObject() ) {
++            size_t n = te->traits.size();
++            for(const auto& lft : te->lifetimes) {
++                if( lft.binding() != AST::LifetimeRef::BINDING_UNSPECIFIED )
++                    n ++;
++            }
++            wrap = (n > 1);
++        }
++        else if( const auto* te = ty.m_data.opt_ErasedType() ) {
++            wrap = ((*te)->traits.size() + (*te)->maybe_traits.size() + (*te)->lifetimes.size() > 1);
++        }
++        if( wrap )
++            os << "(";
++        ty.print(os, is_debug);
++        if( wrap )
++            os << ")";
++    }
++}
+ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+ {
+     //os << "TypeRef(";
+@@ -302,7 +325,8 @@ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+         }
+         os << ")";
+         if( !ent.info.m_rettype->is_unit() ) {
+-            os << " -> " << *ent.info.m_rettype;
++            os << " -> ";
++            print_type_no_bounds(os, *ent.info.m_rettype, is_debug);
+         }
+         } break;
+     _(Tuple,
+@@ -319,11 +343,11 @@ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+         if(ent.lifetime != AST::LifetimeRef())
+             os << ent.lifetime << " ";
+         os << (ent.is_mut ? "mut " : "");
+-        ent.inner->print(os, is_debug);
++        print_type_no_bounds(os, *ent.inner, is_debug);
+         } break;
+     _(Pointer,
+         os << "*" << (ent.is_mut ? "mut " : "const ");
+-        ent.inner->print(os, is_debug);
++        print_type_no_bounds(os, *ent.inner, is_debug);
+         )
+     _(Array,
+         os << "[";
+@@ -353,7 +377,8 @@ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+         ent->print_pretty(os, true, is_debug);
+         )
+     _(TraitObject,
+-        os << "(";
++        // The text is re-lexed as proc-macro input: `dyn`, and no parentheses the source does not have
++        os << "dyn ";
+         bool needs_plus = false;
+         for( const auto& it : ent.traits ) {
+             if(needs_plus)  os << "+";
+@@ -368,7 +393,6 @@ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+                 os << it;
+             }
+         }
+-        os << ")";
+         )
+     _(ErasedType,
+         os << "impl ";
+@@ -382,7 +406,7 @@ void TypeRef::print(::std::ostream& os, bool is_debug/*=false*/) const
+         for( const auto& it : ent->maybe_traits ) {
+             if(needs_plus)  os << "+";
+             needs_plus = true;
+-            os << it.hrbs;
++            os << "?" << it.hrbs;
+             it.path->print_pretty(os, true, is_debug);
+         }
+         for( const auto& it : ent->lifetimes ) {
+diff --git a/src/expand/proc_macro.cpp b/src/expand/proc_macro.cpp
+index b6f23b1f..a55eb5c6 100644
+--- a/src/expand/proc_macro.cpp
++++ b/src/expand/proc_macro.cpp
+@@ -634,9 +634,10 @@ namespace {
+             // sends it: bunt 0.2.8's `println!` hands each `$arg:expr` to bunt-macros' `writeln!`, whose parser
+             // takes "none or () delimited group"s for the arguments (jwt-cli 6.2.0). `ident`, `lifetime` and `tt`
+             // fragments are plain tokens.
++            // (the group comes back flattened, so a type with a `+` keeps real parentheses, as an expression does)
+             case TOK_INTERPOLATED_TYPE:
+                 m_pmi.send_none_group_open();
+-                visit_type(const_cast<::Token&>(tok).frag_type());
++                visit_type_no_bounds(const_cast<::Token&>(tok).frag_type());
+                 m_pmi.send_none_group_close();
+                 break;
+             case TOK_INTERPOLATED_PATH:
+@@ -1126,6 +1127,34 @@ namespace {
+                 m_pmi.send_lifetime(x.name().name.c_str());
+             }
+         }
++        /// A type with a `+` in it (`dyn A + B`, `impl A + B`): where the grammar takes a type without bounds (after `&`
++        /// and `*const`, a function pointer's return type) the source has it in parentheses, and so does the output.
++        /// Nothing else is parenthesised: a proc macro that takes a type apart (napi-derive 3.6.12 looks for
++        /// `Type::Slice` under `Type::Reference`) must see the `&[u8]` rustc hands it, not `&([u8])`.
++        static bool type_is_bounds_list(const ::TypeRef& ty)
++        {
++            if( const auto* te = ty.m_data.opt_TraitObject() ) {
++                size_t n = te->traits.size();
++                for(const auto& lft : te->lifetimes) {
++                    if( lft != AST::LifetimeRef() )
++                        n ++;
++                }
++                return n > 1;
++            }
++            if( const auto* te = ty.m_data.opt_ErasedType() ) {
++                return (*te)->traits.size() + (*te)->maybe_traits.size() + (*te)->lifetimes.size() > 1;
++            }
++            return false;
++        }
++        void visit_type_no_bounds(const ::TypeRef& ty)
++        {
++            bool wrap = type_is_bounds_list(ty);
++            if( wrap )
++                m_pmi.send_symbol("(");
++            this->visit_type(ty);
++            if( wrap )
++                m_pmi.send_symbol(")");
++        }
+         void visit_type(const ::TypeRef& ty)
+         {
+             // TODO: Correct handling of visit_type
+@@ -1154,11 +1183,32 @@ namespace {
+                 m_pmi.send_ident(coretype_name(te.core_type));
+                 ),
+             (Function,
+-                ::std::stringstream ss;
+-                ss << ty << " ";
+-                DEBUG("STRING: " << ss.str());
+-
+-                parse_string(ss.str());
++                this->visit_hrbs(te.info.hrbs);
++                if( te.info.is_unsafe )
++                    m_pmi.send_rword("unsafe");
++                if( te.info.m_abi != "" ) {
++                    m_pmi.send_rword("extern");
++                    m_pmi.send_string(te.info.m_abi);
++                }
++                m_pmi.send_rword("fn");
++                m_pmi.send_symbol("(");
++                {
++                    bool first = true;
++                    for(const auto& st : te.info.m_arg_types)
++                    {
++                        sep(first);
++                        this->visit_type(st);
++                    }
++                    if( te.info.is_variadic ) {
++                        sep(first);
++                        m_pmi.send_symbol("...");
++                    }
++                }
++                m_pmi.send_symbol(")");
++                if( !te.info.m_rettype->is_unit() ) {
++                    m_pmi.send_symbol("->");
++                    this->visit_type_no_bounds(*te.info.m_rettype);
++                }
+                 ),
+             (Tuple,
+                 m_pmi.send_symbol("(");
+@@ -1180,9 +1230,7 @@ namespace {
+                 this->visit_lifetime(te.lifetime);
+                 if( te.is_mut )
+                     m_pmi.send_rword("mut");
+-                m_pmi.send_symbol("(");
+-                this->visit_type(*te.inner);
+-                m_pmi.send_symbol(")");
++                this->visit_type_no_bounds(*te.inner);
+                 ),
+             (Pointer,
+                 m_pmi.send_symbol("*");
+@@ -1190,9 +1238,7 @@ namespace {
+                     m_pmi.send_rword("mut");
+                 else
+                     m_pmi.send_rword("const");
+-                m_pmi.send_symbol("(");
+-                this->visit_type(*te.inner);
+-                m_pmi.send_symbol(")");
++                this->visit_type_no_bounds(*te.inner);
+                 ),
+             (Array,
+                 m_pmi.send_symbol("[");
+@@ -1219,7 +1265,6 @@ namespace {
+                 this->visit_path(*te);
+                 ),
+             (TraitObject,
+-                m_pmi.send_symbol("(");
+                 m_pmi.send_rword("dyn");
+                 bool needs_plus = false;
+                 for(const auto& t : te.traits)
+@@ -1236,7 +1281,6 @@ namespace {
+                         this->visit_lifetime(lft);
+                     }
+                 }
+-                m_pmi.send_symbol(")");
+                 ),
+             (ErasedType,
+                 m_pmi.send_rword("impl");
+@@ -1289,11 +1333,24 @@ namespace {
+             if( ! e.args().is_empty() )
+             {
+                 if( e.args().m_is_paren ) {
++                    // The arguments are held as a tuple type and sent as the list they are: `Fn(A)`, not `Fn(A,)`
+                     auto& t = e.args().m_entries.at(0).as_Type();
+-                    this->visit_type(t);    // Should be a tuple
++                    m_pmi.send_symbol("(");
++                    if( const auto* te = t.m_data.opt_Tuple() ) {
++                        bool first = true;
++                        for(const auto& st : te->inner_types)
++                        {
++                            sep(first);
++                            this->visit_type(st);
++                        }
++                    }
++                    m_pmi.send_symbol(")");
++                    // `Fn(A)` has no `-> ()`
+                     auto& rv = e.args().m_entries.at(1).as_AssociatedTyEqual();
+-                    m_pmi.send_symbol("->");
+-                    this->visit_type(rv.second);
++                    if( !rv.second.is_unit() ) {
++                        m_pmi.send_symbol("->");
++                        this->visit_type_no_bounds(rv.second);
++                    }
+                     return ;
+                 }
+ 
+diff --git a/src/version.cpp b/src/version.cpp
+index 3198020d..e46292ef 100644
+--- a/src/version.cpp
++++ b/src/version.cpp
+@@ -13,7 +13,7 @@
+ #define VERSION_PATCH   0
+ 
+ // Number of the last patch in this fork's series: every fix commit bumps it
+-#define VERSION_SERIES  517
++#define VERSION_SERIES  518
+ // rlibs written by an older series are refused (0 = accept all)
+ #define VERSION_SERIES_FLOOR    504
+ 
