@@ -1295,15 +1295,6 @@ proc rust::rust_pg_callback {} {
         configure.ldflags-append        -fuse-ld=${prefix}/bin/ld-274
     }
 
-    # rust-bootstrap requires `macosx_deployment_target` instead of `os.major`
-    if {[option os.platform] eq "darwin" && [vercmp [option macosx_deployment_target] < 10.6]} {
-        # __Unwind_RaiseException
-        depends_lib-delete              port:libunwind
-        depends_lib-append              port:libunwind
-        configure.ldflags-delete        -lunwind
-        configure.ldflags-append        -lunwind
-    }
-
     post-extract {
         xinstall -d ${worksrcpath}/target/[cargo.rust_platform]/release
     }
@@ -1315,8 +1306,7 @@ proc rust::use_right_arch_platform {} {
     if {[option supported_archs] ne "noarch"} {
         supported_archs ppc x86_64 arm64
     }
-    # Until 10.5 is fixed, only 10.6 ppc supported:
-    platforms {darwin >= 10}
+    platforms {darwin >= 9}
     known_fail no
 }
 port::register_callback rust::use_right_arch_platform
