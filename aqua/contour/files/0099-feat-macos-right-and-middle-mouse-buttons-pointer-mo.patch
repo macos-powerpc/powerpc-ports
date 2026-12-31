@@ -1,0 +1,363 @@
+From bb8532e8739a838baca9a2e5d655996e38747164 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 19:39:25 +0000
+Subject: [PATCH] feat(macos): right and middle mouse buttons, pointer motion,
+ context menu
+
+Only the left button and the wheel reached the terminal, and the pointer
+only while it was dragging. A program that tracks the mouse (mc, vim, tmux,
+htop) never saw a right or middle click, nor the pointer moving over it.
+
+- The right and middle buttons are sent to the application when it tracks
+  the mouse, with their drags and release. bridge_mouse_press() and
+  bridge_mouse_release() take the button.
+- When no application takes the press: the right button opens a context
+  menu (Copy, Paste, Select All, the two splits, Close), and the middle
+  button pastes, the selection if there is one, as in Terminal.app, else
+  the clipboard. Shift, the engine's bypass modifier, gets the menu even
+  while an application tracks the mouse.
+- The pointer's motion without a button is tracked (an NSTrackingArea over
+  the visible part of the view, in the key window), which is what
+  any-motion tracking (DECSET 1003) reports, and what tells the engine
+  which cell the pointer is over.
+- The pointer is an I-beam over the terminal.
+- Copy is enabled only while there is a selection, Paste only while the
+  clipboard holds text, in the menu bar as well.
+
+Verified on the G5 (10.6.8) with injected mouse events, reading what the
+shell receives. Under DECSET 1002+1006: left press, drag and release
+(buttons 0, 32, 0), right (2, 34, 2) and middle (1, 1) at the cells
+clicked. Under 1003 the pointer's motion is reported, the real pointer's
+too. With no tracking, a middle click pastes the selected word, and the
+context menu's items are enabled as described. The menu itself was not
+popped up, as that blocks until a click dismisses it.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/SessionBridge.cpp |  32 +++++-
+ src/contour_macos/SessionBridge.h   |  23 ++++-
+ src/contour_macos/TerminalView.h    |   2 +
+ src/contour_macos/TerminalView.mm   | 150 +++++++++++++++++++++++++++-
+ 4 files changed, 198 insertions(+), 9 deletions(-)
+
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index 003608f06..b5ac921de 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -61,6 +61,16 @@ namespace
+             (void) terminal.selector()->extend(to);
+     }
+ 
++    vtbackend::MouseButton toMouseButton(int bridgeButton)
++    {
++        switch (bridgeButton)
++        {
++            case BridgeMouse_Middle: return vtbackend::MouseButton::Middle;
++            case BridgeMouse_Right: return vtbackend::MouseButton::Right;
++            default: return vtbackend::MouseButton::Left;
++        }
++    }
++
+     bool toEngineKey(int bridgeKey, vtbackend::Key& out)
+     {
+         switch (bridgeKey)
+@@ -355,7 +365,7 @@ void bridge_cursor_rect(TerminalSession* session, int* x, int* y, int* width, in
+ // reliably reaches the word/line-selection case. Ticking here is the whole fix — the engine's own
+ // _speedClicks logic then does word/line selection as designed; the frontend does not reimplement it.
+ 
+-void bridge_mouse_press(TerminalSession* session, int x, int y, uint32_t modifiers)
++int bridge_mouse_press(TerminalSession* session, int button, int x, int y, uint32_t modifiers)
+ {
+     auto& terminal = session->terminal();
+     auto const chord = toKeyboardModifiers(modifiers).chord;
+@@ -372,8 +382,10 @@ void bridge_mouse_press(TerminalSession* session, int x, int y, uint32_t modifie
+     // a multi-click land on the same cell.
+     auto const cell = session->pixelToCell(x, y);
+     terminal.sendMouseMoveEvent(chord, cell, pixel, false);
+-    terminal.sendMousePressEvent(chord, vtbackend::MouseButton::Left, cell, pixel, false);
+-    adoptLinearSelection(terminal);
++    auto const taken = unbox(terminal.sendMousePressEvent(chord, toMouseButton(button), cell, pixel, false));
++    if (button == BridgeMouse_Left)
++        adoptLinearSelection(terminal);
++    return taken ? 1 : 0;
+ }
+ 
+ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifiers)
+@@ -405,15 +417,20 @@ int bridge_drag_scroll(TerminalSession* session, int y)
+     return 1;
+ }
+ 
+-void bridge_mouse_release(TerminalSession* session, int x, int y, uint32_t modifiers)
++void bridge_mouse_release(TerminalSession* session, int button, int x, int y, uint32_t modifiers)
+ {
+     session->terminal().tick(std::chrono::steady_clock::now());
+     session->terminal().sendMouseReleaseEvent(toKeyboardModifiers(modifiers).chord,
+-                                              vtbackend::MouseButton::Left,
++                                              toMouseButton(button),
+                                               vtbackend::PixelCoordinate { { x }, { y } },
+                                               false);
+ }
+ 
++void bridge_mouse_leave(TerminalSession* session)
++{
++    session->terminal().sendMouseLeaveEvent();
++}
++
+ void bridge_focus_in(TerminalSession* session)
+ {
+     session->terminal().sendFocusInEvent();
+@@ -476,6 +493,11 @@ bool bridge_is_alternate_screen(TerminalSession* session)
+     return session->terminal().isAlternateScreen();
+ }
+ 
++int bridge_has_selection(TerminalSession* session)
++{
++    return session->terminal().isSelectionAvailable() ? 1 : 0;
++}
++
+ char* bridge_copy_selection(TerminalSession* session)
+ {
+     std::string const text = session->terminal().extractSelectionText();
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index d280f2447..cb1b3ddbf 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -210,9 +210,25 @@ void bridge_set_preedit(TerminalSession* session, char const* utf8Text);
+ /// The cell the cursor is on, in view pixels (top-left origin): where an input method puts its window.
+ void bridge_cursor_rect(TerminalSession* session, int* x, int* y, int* width, int* height);
+ 
+-void bridge_mouse_press(TerminalSession* session, int x, int y, uint32_t modifiers);
++/// Mouse buttons, as bridge_mouse_press() and bridge_mouse_release() take them.
++enum BridgeMouseButton
++{
++    BridgeMouse_Left = 0,
++    BridgeMouse_Middle,
++    BridgeMouse_Right,
++};
++
++/// A button went down. Returns nonzero if an application that tracks the mouse was sent the press;
++/// otherwise the press is the terminal's own to act on (the left button starts a selection there).
++int bridge_mouse_press(TerminalSession* session, int button, int x, int y, uint32_t modifiers);
++
++/// The pointer moved, with a button held or without.
+ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifiers);
+-void bridge_mouse_release(TerminalSession* session, int x, int y, uint32_t modifiers);
++
++void bridge_mouse_release(TerminalSession* session, int button, int x, int y, uint32_t modifiers);
++
++/// The pointer left the view.
++void bridge_mouse_leave(TerminalSession* session);
+ 
+ /// One step of scrolling the history under a selection being dragged, with the pointer at view pixel
+ /// row @p y: above or below the grid, the viewport moves that way by as many lines as the pointer is
+@@ -253,6 +269,9 @@ bool bridge_is_alternate_screen(TerminalSession* session);
+ 
+ // --- edit operations (for the Edit menu) ---
+ 
++/// Nonzero while some text is selected.
++int bridge_has_selection(TerminalSession* session);
++
+ /// Returns the currently selected text as a freshly malloc()'d UTF-8 C string (caller frees),
+ /// or null if there is no selection.
+ char* bridge_copy_selection(TerminalSession* session);
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 5cc5bb11e..168d5f92a 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -44,6 +44,8 @@
+     BOOL _optionIsMeta;      // Option sends ESC + the key; else it composes characters
+     NSString* _markedText;   // what the input method is composing, or nil
+     NSEvent* _keyEvent;      // the key the input method is looking at (not retained)
++    unsigned _buttonsWithApp; // the right and middle buttons (1 << BridgeMouseButton) whose press an
++                              // application took, and so gets the drags and the release of
+ }
+ 
+ // Creates the session (spawning a shell, or connecting over SSH) sized to the given frame, with the
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index 4652fb2b1..28dc0758e 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -282,6 +282,10 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ - (void)sendKeyEvent:(NSEvent*)event;
+ - (void)sendText:(NSString*)text modifiers:(uint32_t)modifiers;
+ - (void)setComposedText:(NSString*)text;
++- (void)paste:(id)sender;
++- (void)otherButton:(int)button down:(NSEvent*)event;
++- (void)otherButton:(int)button dragged:(NSEvent*)event;
++- (void)otherButton:(int)button up:(NSEvent*)event;
+ - (void)syncScroller;
+ - (void)scrollerAction:(NSScroller*)sender;
+ - (NSString*)titleFromWorkingDirectory:(NSString*)cwd;
+@@ -456,6 +460,16 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     // Accept dropped files and text: a file drop pastes its shell-escaped path(s); a text drop pastes
+     // the text. Both go through the normal paste path, so a program reading stdin (or the shell) sees
+     // it exactly as if typed/pasted.
++    // Pointer motion without a button: applications that track it, and what the pointer is over.
++    NSTrackingArea* area = [[NSTrackingArea alloc]
++        initWithRect:NSZeroRect
++             options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow
++                     | NSTrackingInVisibleRect
++               owner:self
++            userInfo:nil];
++    [self addTrackingArea:area];
++    [area release];
++
+     [self registerForDraggedTypes:[NSArray arrayWithObjects:NSFilenamesPboardType,
+                                                             NSStringPboardType,
+                                                             nil]];
+@@ -1166,7 +1180,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     _mouseDownPoint = p;
+     _dragging = NO;
+     contour_macos::bridge_mouse_press(
+-        session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
++        session, contour_macos::BridgeMouse_Left, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
+     [self setNeedsDisplay:YES];
+ }
+ 
+@@ -1218,10 +1232,142 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+         return;
+     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+     contour_macos::bridge_mouse_release(
+-        session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
++        session, contour_macos::BridgeMouse_Left, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
+     [self setNeedsDisplay:YES];
+ }
+ 
++// The right and middle buttons belong to an application that tracks the mouse. When none took the
++// press, the right button opens the context menu, and the middle one pastes: the selection if there is
++// one, as in Terminal.app, else the clipboard.
++- (void)otherButton:(int)button down:(NSEvent*)event
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    if (contour_macos::bridge_mouse_press(session, button, (int) p.x, (int) p.y,
++                                          bridgeModifiers([event modifierFlags])))
++    {
++        _buttonsWithApp |= 1u << button;
++        return;
++    }
++    if (button == contour_macos::BridgeMouse_Right)
++    {
++        [NSMenu popUpContextMenu:[self menuForEvent:event] withEvent:event forView:self];
++        return;
++    }
++    char* selected = contour_macos::bridge_copy_selection(session);
++    if (selected)
++    {
++        contour_macos::bridge_paste(session, selected);
++        free(selected);
++    }
++    else
++        [self paste:nil];
++}
++
++- (void)otherButton:(int)button dragged:(NSEvent*)event
++{
++    TerminalSession* session = [self session];
++    if (!session || !(_buttonsWithApp & (1u << button)))
++        return;
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    contour_macos::bridge_mouse_move(session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
++}
++
++- (void)otherButton:(int)button up:(NSEvent*)event
++{
++    TerminalSession* session = [self session];
++    if (!session || !(_buttonsWithApp & (1u << button)))
++        return;
++    _buttonsWithApp &= ~(1u << button);
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    contour_macos::bridge_mouse_release(session, button, (int) p.x, (int) p.y,
++                                        bridgeModifiers([event modifierFlags]));
++}
++
++- (void)rightMouseDown:(NSEvent*)event
++{
++    [self otherButton:contour_macos::BridgeMouse_Right down:event];
++}
++
++- (void)rightMouseDragged:(NSEvent*)event
++{
++    [self otherButton:contour_macos::BridgeMouse_Right dragged:event];
++}
++
++- (void)rightMouseUp:(NSEvent*)event
++{
++    [self otherButton:contour_macos::BridgeMouse_Right up:event];
++}
++
++- (void)otherMouseDown:(NSEvent*)event
++{
++    if ([event buttonNumber] == 2)
++        [self otherButton:contour_macos::BridgeMouse_Middle down:event];
++}
++
++- (void)otherMouseDragged:(NSEvent*)event
++{
++    if ([event buttonNumber] == 2)
++        [self otherButton:contour_macos::BridgeMouse_Middle dragged:event];
++}
++
++- (void)otherMouseUp:(NSEvent*)event
++{
++    if ([event buttonNumber] == 2)
++        [self otherButton:contour_macos::BridgeMouse_Middle up:event];
++}
++
++- (void)mouseMoved:(NSEvent*)event
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    contour_macos::bridge_mouse_move(session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
++}
++
++- (void)mouseExited:(NSEvent*)event
++{
++    (void) event;
++    TerminalSession* session = [self session];
++    if (session)
++        contour_macos::bridge_mouse_leave(session);
++}
++
++- (void)resetCursorRects
++{
++    [self addCursorRect:[self visibleRect] cursor:[NSCursor IBeamCursor]];
++}
++
++// Opened by a right click no application took. The items go to the first responder, like their
++// namesakes in the menu bar: this view for the Edit ones, the window's controller for the pane ones.
++- (NSMenu*)menuForEvent:(NSEvent*)event
++{
++    (void) event;
++    NSMenu* menu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
++    [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""];
++    [menu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@""];
++    [menu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@""];
++    [menu addItem:[NSMenuItem separatorItem]];
++    [menu addItemWithTitle:@"Split Vertically" action:@selector(splitVertically:) keyEquivalent:@""];
++    [menu addItemWithTitle:@"Split Horizontally" action:@selector(splitHorizontally:) keyEquivalent:@""];
++    [menu addItem:[NSMenuItem separatorItem]];
++    [menu addItemWithTitle:@"Close" action:@selector(closePane:) keyEquivalent:@""];
++    return menu;
++}
++
++- (BOOL)validateMenuItem:(NSMenuItem*)item
++{
++    TerminalSession* session = [self session];
++    if ([item action] == @selector(copy:))
++        return session && contour_macos::bridge_has_selection(session);
++    if ([item action] == @selector(paste:))
++        return session && [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString] != nil;
++    return YES;
++}
++
+ - (void)scrollWheel:(NSEvent*)event
+ {
+     TerminalSession* session = [self session];
+-- 
+2.43.0
+

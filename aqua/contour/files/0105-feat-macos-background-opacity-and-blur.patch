@@ -1,0 +1,540 @@
+From 84cdebda674d7a84572bd4e73ecfb03ee6b9a3c7 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 20:15:31 +0000
+Subject: [PATCH] feat(macos): background opacity and blur
+
+The window was always opaque.
+
+New settings, for windows opened afterwards like the others:
+- `opacity` (CONTOUR_OPACITY), 0.2 to 1.0: how much of the default
+  background colour hides what is behind the window. Text, coloured cell
+  backgrounds and images stay opaque, and so do the title bar, the tab
+  bar and the find bar.
+- `blur` (CONTOUR_BLUR): blurs what shows through.
+Preferences has a slider and a checkbox for them.
+
+How: a frame's default background is what the render target clears to,
+so that clear now carries the opacity, premultiplied, which is how the
+window server composites a surface that is not opaque. The GL target
+already blended alpha correctly; its context's surface is marked not
+opaque. The CPU target's blendOver() added source and destination alpha
+(saturating), which is right only over an opaque destination; it now
+uses the GL target's One / OneMinusSrcAlpha, the same result where the
+destination is opaque. The view hands such a frame to the window as
+premultiplied and in copy mode, and reports itself not opaque; the window
+is made non-opaque with a clear background, so the find bar now paints
+its own.
+
+Blur is the window server's, through a call that is not public
+(CGSSetWindowBackgroundBlurRadius, in CoreGraphics since 10.5; present in
+10.6.8's). It is looked up at run time and skipped with a log line where
+it is missing.
+
+Verified on the G5 (10.6.8), GL and CPU renderers, at opacity 0.7, from
+the alpha channel of the captured window: the background is 178 or 179
+of 255 with the theme's colour, text reaches 255, the title bar, tab bar
+and find bar are 255. The blur call reports no error; what it looks like
+was not checked, as that would take a picture of the desktop behind.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/FindBarView.mm              | 10 ++++
+ src/contour_macos/PixelBuffer.h               | 20 ++++----
+ src/contour_macos/PreferencesController.h     |  3 ++
+ src/contour_macos/PreferencesController.mm    | 50 ++++++++++++++++++-
+ src/contour_macos/SessionBridge.cpp           |  1 +
+ src/contour_macos/SessionBridge.h             |  1 +
+ src/contour_macos/SoftwareRenderTarget.cpp    |  2 +-
+ src/contour_macos/SoftwareRenderTarget.h      | 14 ++++--
+ src/contour_macos/TerminalSession.cpp         | 14 +++---
+ src/contour_macos/TerminalSession.h           |  1 +
+ src/contour_macos/TerminalSettings.h          |  4 ++
+ src/contour_macos/TerminalSettings.mm         |  7 +++
+ src/contour_macos/TerminalView.h              |  1 +
+ src/contour_macos/TerminalView.mm             | 22 ++++++--
+ src/contour_macos/TerminalWindowController.mm | 30 +++++++++++
+ 15 files changed, 155 insertions(+), 25 deletions(-)
+
+diff --git a/src/contour_macos/FindBarView.mm b/src/contour_macos/FindBarView.mm
+index 325706861..485de6799 100644
+--- a/src/contour_macos/FindBarView.mm
++++ b/src/contour_macos/FindBarView.mm
+@@ -121,6 +121,16 @@ CGFloat const StatusWidth = 96;
+     [_steps setEnabled:found];
+ }
+ 
++// The window's own background, which a window with a translucent terminal does not draw.
++- (void)drawRect:(NSRect)dirtyRect
++{
++    (void) dirtyRect;
++    [[NSColor windowBackgroundColor] set];
++    NSRectFill([self bounds]);
++    [[NSColor colorWithCalibratedWhite:0.55 alpha:1.0] set];
++    NSRectFill(NSMakeRect(0, [self bounds].size.height - 1, [self bounds].size.width, 1));
++}
++
+ // --- the field ---
+ 
+ - (void)controlTextDidChange:(NSNotification*)note
+diff --git a/src/contour_macos/PixelBuffer.h b/src/contour_macos/PixelBuffer.h
+index 6100cd6aa..d84d28289 100644
+--- a/src/contour_macos/PixelBuffer.h
++++ b/src/contour_macos/PixelBuffer.h
+@@ -47,17 +47,17 @@ class PixelBuffer
+ 
+     void fillTransparent() noexcept { std::fill(_data.begin(), _data.end(), uint8_t { 0 }); }
+ 
+-    /// Fills every pixel with an opaque (r, g, b). Used to establish the terminal's default
+-    /// background before the renderer composites cells over it (the renderer only paints cells
+-    /// whose background differs from the default, so the default must come from here).
+-    void fillOpaque(uint8_t r, uint8_t g, uint8_t b) noexcept
++    /// Fills every pixel with (r, g, b, a). Used to establish the terminal's default background
++    /// before the renderer composites cells over it (the renderer only paints cells whose background
++    /// differs from the default, so the default must come from here).
++    void fill(uint8_t r, uint8_t g, uint8_t b, uint8_t a) noexcept
+     {
+         for (size_t i = 0; i + 3 < _data.size(); i += 4)
+         {
+             _data[i + 0] = r;
+             _data[i + 1] = g;
+             _data[i + 2] = b;
+-            _data[i + 3] = 255;
++            _data[i + 3] = a;
+         }
+     }
+ 
+@@ -101,10 +101,12 @@ struct FloatColor
+     return static_cast<uint8_t>(clamped * 255.0f + 0.5f);
+ }
+ 
+-/// Composites a straight-alpha source color over the destination pixel, matching the
+-/// contour render pipeline's blend state exactly:
++/// Composites a straight-alpha source color over the destination pixel, with the GL backend's blend
++/// state:
+ ///   RGB: src.rgb * src.a + dst.rgb * (1 - src.a)   (SrcAlpha / OneMinusSrcAlpha)
+-///   A:   src.a + dst.a                              (One / One, additive, saturating)
++///   A:   src.a + dst.a * (1 - src.a)               (One / OneMinusSrcAlpha)
++/// Over an opaque destination that is plain source-over. Over one that is not (a default background
++/// with an opacity), the destination holds premultiplied colors and the result is premultiplied too.
+ inline void blendOver(uint8_t* dst, FloatColor const& src) noexcept
+ {
+     auto const d = fromBytes(dst);
+@@ -112,7 +114,7 @@ inline void blendOver(uint8_t* dst, FloatColor const& src) noexcept
+     dst[0] = toByte(src.r * src.a + d.r * inv);
+     dst[1] = toByte(src.g * src.a + d.g * inv);
+     dst[2] = toByte(src.b * src.a + d.b * inv);
+-    dst[3] = toByte(src.a + d.a);
++    dst[3] = toByte(src.a + d.a * inv);
+ }
+ 
+ } // namespace contour_macos
+diff --git a/src/contour_macos/PreferencesController.h b/src/contour_macos/PreferencesController.h
+index 23212f683..031b56bd0 100644
+--- a/src/contour_macos/PreferencesController.h
++++ b/src/contour_macos/PreferencesController.h
+@@ -19,6 +19,9 @@
+     NSTextField* _shellNote;
+     NSButton* _scrollbarButton;
+     NSButton* _optionAsMetaButton;
++    NSSlider* _opacitySlider;
++    NSTextField* _opacityLabel;
++    NSButton* _blurButton;
+ }
+ 
+ + (PreferencesController*)sharedController;
+diff --git a/src/contour_macos/PreferencesController.mm b/src/contour_macos/PreferencesController.mm
+index 9e196d16a..8fb06edfe 100644
+--- a/src/contour_macos/PreferencesController.mm
++++ b/src/contour_macos/PreferencesController.mm
+@@ -16,7 +16,7 @@ namespace
+ {
+ 
+ CGFloat const WindowWidth = 480;
+-CGFloat const WindowHeight = 290;
++CGFloat const WindowHeight = 326;
+ CGFloat const LabelX = 20;
+ CGFloat const LabelWidth = 100;
+ CGFloat const ControlX = 128;
+@@ -123,6 +123,7 @@ PreferencesController* sharedInstance = nil;
+ - (NSFont*)storedFont;
+ - (void)showFont:(NSString*)family size:(double)size;
+ - (void)showColorsOf:(TerminalSettings*)settings;
++- (void)showOpacity;
+ - (void)showShellChoice:(BOOL)otherShell;
+ - (NSString*)saveShell;
+ @end
+@@ -192,6 +193,22 @@ PreferencesController* sharedInstance = nil;
+                                 NSMomentaryPushInButton, self, @selector(resetColors:));
+     [reset setToolTip:@"Use the theme's colors"];
+ 
++    y -= RowHeight;
++    addLabel(content, @"Opacity:", NSMakeRect(LabelX, y, LabelWidth, 17), right);
++    _opacitySlider = [[NSSlider alloc] initWithFrame:NSMakeRect(ControlX, y - 3, 140, 21)];
++    [_opacitySlider setMinValue:20];
++    [_opacitySlider setMaxValue:100];
++    [_opacitySlider setContinuous:YES];
++    [_opacitySlider setTarget:self];
++    [_opacitySlider setAction:@selector(opacityChanged:)];
++    [_opacitySlider setToolTip:@"How much of the background colour hides what is behind the window"];
++    [content addSubview:_opacitySlider];
++    [_opacitySlider release];
++    _opacityLabel = addLabel(content, @"", NSMakeRect(ControlX + 146, y, 44, 17), NSLeftTextAlignment);
++    _blurButton = addButton(content, @"Blur", NSMakeRect(ControlX + 196, y - 1, 120, 18), NSSwitchButton, self,
++                            @selector(blurChanged:));
++    [_blurButton setToolTip:@"Blur what shows through the background"];
++
+     y -= RowHeight;
+     addLabel(content, @"Shell:", NSMakeRect(LabelX, y, LabelWidth, 17), right);
+     _loginShellButton = addButton(content, [NSString stringWithFormat:@"Login shell (%@)", loginShell()],
+@@ -247,6 +264,17 @@ PreferencesController* sharedInstance = nil;
+ 
+     [_scrollbarButton setState:settings->showsScrollbar ? NSOnState : NSOffState];
+     [_optionAsMetaButton setState:settings->optionIsMeta ? NSOnState : NSOffState];
++    [_opacitySlider setDoubleValue:settings->opacity * 100];
++    [_blurButton setState:settings->blursBackground ? NSOnState : NSOffState];
++    [self showOpacity];
++}
++
++// The percentage beside the slider; Blur means something only under a background that is not opaque.
++- (void)showOpacity
++{
++    int const percent = (int) ([_opacitySlider doubleValue] + 0.5);
++    [_opacityLabel setStringValue:[NSString stringWithFormat:@"%d%%", percent]];
++    [_blurButton setEnabled:percent < 100];
+ }
+ 
+ // The stored font as the font panel starts from: the family's regular face, or the fixed-pitch
+@@ -395,6 +423,26 @@ PreferencesController* sharedInstance = nil;
+     [[NSUserDefaults standardUserDefaults] setBool:[_scrollbarButton state] == NSOnState forKey:ContourScrollbarKey];
+ }
+ 
++// --- opacity ---
++
++- (void)opacityChanged:(id)sender
++{
++    (void) sender;
++    int const percent = (int) ([_opacitySlider doubleValue] + 0.5);
++    NSUserDefaults* defaults = [NSUserDefaults standardUserDefaults];
++    if (percent >= 100)
++        [defaults removeObjectForKey:ContourOpacityKey];
++    else
++        [defaults setDouble:percent / 100.0 forKey:ContourOpacityKey];
++    [self showOpacity];
++}
++
++- (void)blurChanged:(id)sender
++{
++    (void) sender;
++    [[NSUserDefaults standardUserDefaults] setBool:[_blurButton state] == NSOnState forKey:ContourBlurKey];
++}
++
+ // --- keyboard ---
+ 
+ - (void)optionAsMetaChanged:(id)sender
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index ac02d505b..93a050387 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -226,6 +226,7 @@ TerminalSession* bridge_create(int widthPx,
+                                std::move(callbacks),
+                                backend,
+                                palette,
++                               static_cast<float>(std::clamp(colors.opacity, 0.0, 1.0)),
+                                std::move(sshOptions),
+                                shell,
+                                std::filesystem::path(workingDirectory ? workingDirectory : ""));
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index 3bd936dea..789381301 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -84,6 +84,7 @@ struct BridgeColors
+     char const* themeName; ///< "dark" or "light" (case-insensitive); anything else = dark
+     int32_t text;          ///< 0xRRGGBB, or -1 for the theme's
+     int32_t background;    ///< 0xRRGGBB, or -1 for the theme's
++    double opacity;        ///< of the default background, 0..1: 1 is opaque
+ };
+ 
+ /// Writes a theme's default text and background colours (0xRRGGBB), as the preferences show them.
+diff --git a/src/contour_macos/SoftwareRenderTarget.cpp b/src/contour_macos/SoftwareRenderTarget.cpp
+index cbfc8a5ca..d35b901b8 100644
+--- a/src/contour_macos/SoftwareRenderTarget.cpp
++++ b/src/contour_macos/SoftwareRenderTarget.cpp
+@@ -66,7 +66,7 @@ SoftwareRenderTarget::SoftwareRenderTarget(ImageSize size):
+ 
+ void SoftwareRenderTarget::beginFrame()
+ {
+-    _output.fillOpaque(_bgR, _bgG, _bgB);
++    _output.fill(_bgR, _bgG, _bgB, _bgA);
+     _rects.clear();
+     _imagesBelowText.clear();
+     _textTiles.clear();
+diff --git a/src/contour_macos/SoftwareRenderTarget.h b/src/contour_macos/SoftwareRenderTarget.h
+index e7a2ab2fe..5f2e902fc 100644
+--- a/src/contour_macos/SoftwareRenderTarget.h
++++ b/src/contour_macos/SoftwareRenderTarget.h
+@@ -50,12 +50,15 @@ class SoftwareRenderTarget final:
+ 
+     /// Sets the color beginFrame() clears the surface to — the terminal's default background. The
+     /// renderer only paints cells whose background differs from the default, so this establishes the
+-    /// base color; and the blit treats the buffer as opaque, so it must be an opaque RGB.
+-    void setDefaultBackground(uint8_t r, uint8_t g, uint8_t b) noexcept
++    /// base color.
++    /// @param opacity Of that background, 0..1. Below 1 the output buffer holds premultiplied colors
++    ///                with the coverage in the alpha channel, for a window that is not opaque.
++    void setDefaultBackground(uint8_t r, uint8_t g, uint8_t b, float opacity = 1.0f) noexcept
+     {
+-        _bgR = r;
+-        _bgG = g;
+-        _bgB = b;
++        _bgR = toByte(static_cast<float>(r) / 255.0f * opacity);
++        _bgG = toByte(static_cast<float>(g) / 255.0f * opacity);
++        _bgB = toByte(static_cast<float>(b) / 255.0f * opacity);
++        _bgA = toByte(opacity);
+     }
+ 
+     // --- vtrasterizer::RenderTarget ---
+@@ -167,6 +170,7 @@ class SoftwareRenderTarget final:
+     uint8_t _bgR = 0x1a;
+     uint8_t _bgG = 0x17;
+     uint8_t _bgB = 0x16;
++    uint8_t _bgA = 0xff;
+ };
+ 
+ } // namespace contour_macos
+diff --git a/src/contour_macos/TerminalSession.cpp b/src/contour_macos/TerminalSession.cpp
+index 6ce08fc3b..66953b4c2 100644
+--- a/src/contour_macos/TerminalSession.cpp
++++ b/src/contour_macos/TerminalSession.cpp
+@@ -162,6 +162,7 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+                                  Callbacks callbacks,
+                                  RenderBackend backend,
+                                  vtbackend::ColorPalette colorPalette,
++                                 float backgroundOpacity,
+                                  SshOptions ssh,
+                                  std::string shellOverride,
+                                  std::filesystem::path workingDirectory):
+@@ -191,18 +192,19 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+     {
+         auto gl = std::make_unique<GLRenderTarget>(surfaceSize);
+         // The renderer paints only cells whose background differs from the default, so the backend
+-        // must clear to the theme's default background to establish it.
+-        gl->setClearColor(static_cast<float>(bg.red) / 255.f,
+-                          static_cast<float>(bg.green) / 255.f,
+-                          static_cast<float>(bg.blue) / 255.f,
+-                          1.0f);
++        // must clear to the theme's default background to establish it. Premultiplied by its opacity,
++        // which is what the window server composites a surface that is not opaque as.
++        gl->setClearColor(static_cast<float>(bg.red) / 255.f * backgroundOpacity,
++                          static_cast<float>(bg.green) / 255.f * backgroundOpacity,
++                          static_cast<float>(bg.blue) / 255.f * backgroundOpacity,
++                          backgroundOpacity);
+         _gl = gl.get();
+         _renderTarget = std::move(gl);
+     }
+     else
+     {
+         auto sw = std::make_unique<SoftwareRenderTarget>(surfaceSize);
+-        sw->setDefaultBackground(bg.red, bg.green, bg.blue);
++        sw->setDefaultBackground(bg.red, bg.green, bg.blue, backgroundOpacity);
+         _software = sw.get();
+         _renderTarget = std::move(sw);
+     }
+diff --git a/src/contour_macos/TerminalSession.h b/src/contour_macos/TerminalSession.h
+index 1f0a7bb67..9e636787e 100644
+--- a/src/contour_macos/TerminalSession.h
++++ b/src/contour_macos/TerminalSession.h
+@@ -80,6 +80,7 @@ class TerminalSession: public vtbackend::Terminal::Events
+                     Callbacks callbacks,
+                     RenderBackend backend,
+                     vtbackend::ColorPalette colorPalette,
++                    float backgroundOpacity,
+                     SshOptions ssh,
+                     std::string shellOverride,
+                     std::filesystem::path workingDirectory);
+diff --git a/src/contour_macos/TerminalSettings.h b/src/contour_macos/TerminalSettings.h
+index affc46faf..8a7a1e7a2 100644
+--- a/src/contour_macos/TerminalSettings.h
++++ b/src/contour_macos/TerminalSettings.h
+@@ -14,6 +14,8 @@ extern NSString* const ContourSshKey;
+ extern NSString* const ContourShellKey;
+ extern NSString* const ContourScrollbarKey;
+ extern NSString* const ContourOptionAsMetaKey;
++extern NSString* const ContourOpacityKey;
++extern NSString* const ContourBlurKey;
+ 
+ // The settings every pane of a window is created with.
+ @interface TerminalSettings: NSObject
+@@ -29,6 +31,8 @@ extern NSString* const ContourOptionAsMetaKey;
+     NSString* shell;          // nil = login shell
+     BOOL showsScrollbar;
+     BOOL optionIsMeta;        // Option sends ESC + the key; else it composes characters
++    double opacity;           // of the default background: 1 is opaque
++    BOOL blursBackground;     // blur what shows through a background that is not opaque
+ }
+ 
+ // What NSUserDefaults holds (the Preferences window edits it), with built-in defaults for what it
+diff --git a/src/contour_macos/TerminalSettings.mm b/src/contour_macos/TerminalSettings.mm
+index b8bfe89b2..cfb245672 100644
+--- a/src/contour_macos/TerminalSettings.mm
++++ b/src/contour_macos/TerminalSettings.mm
+@@ -16,12 +16,16 @@ NSString* const ContourSshKey = @"ssh";
+ NSString* const ContourShellKey = @"shell";
+ NSString* const ContourScrollbarKey = @"scrollbar";
+ NSString* const ContourOptionAsMetaKey = @"optionAsMeta";
++NSString* const ContourOpacityKey = @"opacity";
++NSString* const ContourBlurKey = @"blur";
+ 
+ namespace
+ {
+ 
+ NSString* const DefaultFontFamily = @"Menlo";
+ double const DefaultFontSize = 14.0;
++// Below this the text is hard to read against whatever is behind the window.
++double const SmallestOpacity = 0.2;
+ 
+ NSString* themeNamed(NSString* name)
+ {
+@@ -100,6 +104,9 @@ NSString* lookUp(NSUserDefaults* defaults, NSString* key, NSDictionary* environm
+     settings->showsScrollbar = isOn(lookUp(defaults, ContourScrollbarKey, environment, @"CONTOUR_SCROLLBAR"));
+     settings->optionIsMeta =
+         isOn(lookUp(defaults, ContourOptionAsMetaKey, environment, @"CONTOUR_OPTION_AS_META"));
++    NSString* const opacity = lookUp(defaults, ContourOpacityKey, environment, @"CONTOUR_OPACITY");
++    settings->opacity = [opacity length] ? MAX(SmallestOpacity, MIN([opacity doubleValue], 1.0)) : 1.0;
++    settings->blursBackground = isOn(lookUp(defaults, ContourBlurKey, environment, @"CONTOUR_BLUR"));
+     return settings;
+ }
+ 
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index de6bff830..82e03c7ca 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -53,6 +53,7 @@ typedef struct
+     BOOL _optionIsMeta;      // Option sends ESC + the key; else it composes characters
+     NSString* _markedText;   // what the input method is composing, or nil
+     NSEvent* _keyEvent;      // the key the input method is looking at (not retained)
++    BOOL _translucent;       // the default background is not opaque: the frames carry alpha
+     unsigned _buttonsWithApp; // the right and middle buttons (1 << BridgeMouseButton) whose press an
+                               // application took, and so gets the drags and the release of
+ }
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index 32d267eee..7d2942bf8 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -361,6 +361,8 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     colors.themeName = [settings->theme UTF8String];
+     colors.text = settings->textColor;
+     colors.background = settings->backgroundColor;
++    colors.opacity = settings->opacity;
++    _translucent = settings->opacity < 1.0;
+ 
+     // Parse "user@host[:port]" into a BridgeSshConfig. Empty destination => local shell.
+     contour_macos::BridgeSshConfig ssh;
+@@ -520,6 +522,12 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+         NSLog(@"TerminalView: failed to create GL context");
+         return;
+     }
++    // A surface is opaque unless told otherwise: the window server then ignores the frame's alpha.
++    if (_translucent)
++    {
++        GLint const opaque = 0;
++        [_glContext setValues:&opaque forParameter:NSOpenGLCPSurfaceOpacity];
++    }
+     // NB: no setView: here — the view is not in a window yet, so it would fail. drawFrameGL
+     // attaches the view lazily once there is a drawable.
+ }
+@@ -554,6 +562,11 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     [super dealloc];
+ }
+ 
++- (BOOL)isOpaque
++{
++    return !_translucent;
++}
++
+ - (BOOL)isFlipped
+ {
+     return YES; // top-left origin, matching the render buffer
+@@ -929,10 +942,11 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     if (!bytes || w <= 0 || h <= 0)
+         return next;
+ 
+-    // Straight (non-premultiplied) RGBA; the terminal frame is effectively opaque so the
+-    // alpha channel is treated as skipped rather than premultiplied.
++    // An opaque frame's alpha channel is skipped. A frame over a background that is not opaque holds
++    // premultiplied colors, and replaces what the window held rather than being blended over it.
+     uint32_t const bitmapInfo =
+-        (uint32_t) kCGImageAlphaNoneSkipLast | (uint32_t) kCGBitmapByteOrderDefault;
++        (uint32_t) (_translucent ? kCGImageAlphaPremultipliedLast : kCGImageAlphaNoneSkipLast)
++        | (uint32_t) kCGBitmapByteOrderDefault;
+     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+     CGContextRef bmp = CGBitmapContextCreate(
+         const_cast<uint8_t*>(bytes), (size_t) w, (size_t) h, 8, (size_t) w * 4, cs, bitmapInfo);
+@@ -946,6 +960,8 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+             // CGContextDrawImage draws the frame upside down, so flip the CTM about the
+             // frame height (translate up by h, scale Y by -1) to land row 0 at the top.
+             CGContextSaveGState(ctx);
++            if (_translucent)
++                CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+             CGContextTranslateCTM(ctx, 0, (CGFloat) h);
+             CGContextScaleCTM(ctx, 1.0, -1.0);
+             CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat) w, (CGFloat) h), image);
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+index ad779b1a4..65fbf7034 100644
+--- a/src/contour_macos/TerminalWindowController.mm
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -7,6 +7,7 @@
+ 
+ #include <contour_macos/WorkspaceBridge.h>
+ 
++#include <dlfcn.h>
+ #include <math.h>
+ #include <stdint.h>
+ 
+@@ -25,11 +26,32 @@ double const SmallestFontSize = 6;
+ double const LargestFontSize = 72;
+ CGFloat const DividerGrabMargin = 3;
+ 
++int const BackgroundBlurRadius = 20;
++
+ NSNumber* keyFor(uint64_t session)
+ {
+     return [NSNumber numberWithUnsignedLongLong:session];
+ }
+ 
++// Blurs what shows through the window's translucent parts. The window server can do it, but the call
++// is not public (CGSSetWindowBackgroundBlurRadius, there since 10.5), so it is looked up at run time
++// and skipped where it is missing.
++void blurBehind(NSWindow* window, int radius)
++{
++    typedef int (*MainConnection)(void);
++    typedef int (*SetBlurRadius)(int connection, int window, int radius);
++    MainConnection mainConnection = (MainConnection) dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
++    SetBlurRadius setBlurRadius = (SetBlurRadius) dlsym(RTLD_DEFAULT, "CGSSetWindowBackgroundBlurRadius");
++    if (!mainConnection || !setBlurRadius)
++    {
++        NSLog(@"contour: this system has no window background blur");
++        return;
++    }
++    int const error = setBlurRadius(mainConnection(), (int) [window windowNumber], radius);
++    if (error)
++        NSLog(@"contour: blurring the window background failed (%d)", error);
++}
++
+ } // namespace
+ 
+ // A window that can still become key/main while borderless, which is required for traditional
+@@ -128,6 +150,14 @@ NSNumber* keyFor(uint64_t session)
+                                                    defer:NO];
+     [_window setReleasedWhenClosed:NO];
+     [_window setTitle:@"contour"];
++    // A background that is not opaque shows what is behind the window, which the window must allow.
++    if (settings->opacity < 1.0)
++    {
++        [_window setOpaque:NO];
++        [_window setBackgroundColor:[NSColor clearColor]];
++        if (settings->blursBackground)
++            blurBehind(_window, BackgroundBlurRadius);
++    }
+     _root = [[NSView alloc] initWithFrame:frame];
+     [_root setAutoresizesSubviews:YES];
+     [_window setContentView:_root];

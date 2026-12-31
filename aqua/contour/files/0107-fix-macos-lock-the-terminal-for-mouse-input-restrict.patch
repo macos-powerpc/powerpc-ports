@@ -1,0 +1,1358 @@
+From fbc12ea9c17a648d9ccb1da398330370b8779448 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 20:48:49 +0000
+Subject: [PATCH] fix(macos): lock the terminal for mouse input, restrict link
+ schemes, and other review follow-ups
+
+What a review of the preceding patches turned up.
+
+Safety:
+- The mouse and scroll bridge functions take the terminal's lock, as the
+  engine asks of a frontend. They read and change what the parser thread
+  writes (the cell under the pointer, the selection, the viewport), and
+  since pointer motion is tracked they run on every move over a pane, not
+  only during a drag. Copying the selection takes it too.
+- Command-click opens only http, https, ftp and mailto links, the schemes
+  the engine itself finds in text. An application's own link (OSC 8) may
+  name any scheme, and the system mounts a share or starts a remote
+  session for some. A file link is shown in the Finder only if it is on
+  this machine. The context menu names the target ("Open https://...") and
+  offers it only when it will be followed; Copy Link is always there.
+
+Old bugs met on the way:
+- The keypad's Enter sent Ctrl-C (AppKit reports it as 0x03); it sends
+  Return. The function keys the terminal has no code for (F13 and up,
+  Help, ...) sent private-use characters; they send nothing.
+- A program changing the default background (OSC 11) had no visible
+  effect, as the render targets cleared to the colour they were built
+  with. Each frame now follows the palette.
+
+Behaviour:
+- The press no longer sends a move first: the engine has since learnt to
+  take the press's own position, and the move cost a tracking application
+  an extra report.
+- Text that ends a composition is sent without the modifiers of the key
+  that ended it.
+- Find gives the engine its pattern again at every step: the terminal has
+  one search pattern, and a double click sets it too.
+- A pane that leaves the window (its tab is hidden, another pane is
+  zoomed) stops its drag-scroll timer, drops its composition and
+  application-held buttons, and tells its application about the focus.
+- A shell exiting in a tab that is not showing no longer rebuilds what is
+  on screen or takes the keyboard from the find field.
+- A bar closed in full screen is taken off the window size that leaving
+  full screen restores.
+- The background picture is refitted when a live resize ends, not at each
+  of its steps, and is decoded once.
+- With Command held, a link under the pointer is looked up when the
+  pointer enters another cell, not at every move.
+- The engine is told that Command follows links, so that it reveals
+  an application's link under the pointer for the same key.
+
+Tidying: the find status type is the bridge's; bridge_send_text() joins
+surrogates with libunicode; the clears use Terminal::rowsDropped() and
+Grid::logicalLineHead(); one Background struct; an unused font size
+getter chain and the workspace's null checks are gone; the search field
+reports a change once.
+
+Verified on the G5 (10.6.8) by re-running every scenario of the
+preceding patches, plus: keypad Enter and F13; a tracking application's
+reports for the three buttons without the extra move; smb: and a remote
+file: link refused, https: and a local file: followed; a shell exiting in
+a hidden tab with the find field focused; OSC 11 on both renderers, with
+and without picture and opacity.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/EngineSetup.cpp             |  59 +++---
+ src/contour_macos/EngineSetup.h               |  22 ++-
+ src/contour_macos/FindBarView.mm              |  10 +-
+ src/contour_macos/SessionBridge.cpp           | 120 ++++++------
+ src/contour_macos/SessionBridge.h             |  17 +-
+ src/contour_macos/TerminalSession.cpp         |  55 +++---
+ src/contour_macos/TerminalSession.h           |  23 +--
+ src/contour_macos/TerminalView.h              |  24 +--
+ src/contour_macos/TerminalView.mm             | 177 ++++++++++++------
+ src/contour_macos/TerminalWindowController.mm |  50 +++--
+ src/contour_macos/WorkspaceBridge.cpp         |  56 ++----
+ 11 files changed, 350 insertions(+), 263 deletions(-)
+
+diff --git a/src/contour_macos/EngineSetup.cpp b/src/contour_macos/EngineSetup.cpp
+index 273d1546d..924abf9b4 100644
+--- a/src/contour_macos/EngineSetup.cpp
++++ b/src/contour_macos/EngineSetup.cpp
+@@ -17,6 +17,19 @@ namespace contour_macos
+ 
+ namespace
+ {
++    /// A bitmap context drawing premultiplied RGBA8 into @p pixels, whose first row is the top one.
++    /// The caller releases it. Null if CoreGraphics refuses.
++    [[nodiscard]] CGContextRef makeRgbaContext(uint8_t* pixels, size_t width, size_t height)
++    {
++        // Cast each flag before OR-ing to avoid the deprecated enum-enum conversion.
++        uint32_t const bitmapInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedLast)
++                                    | static_cast<uint32_t>(kCGBitmapByteOrderDefault);
++        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++        CGContextRef context = CGBitmapContextCreate(pixels, width, height, 8, width * 4, colorSpace, bitmapInfo);
++        CGColorSpaceRelease(colorSpace);
++        return context;
++    }
++
+     /// Decodes a PNG (or any format ImageIO recognizes) into tightly-packed straight-alpha RGBA8,
+     /// using ImageIO/CoreGraphics. This is the decoder the engine's PNG image path (GIP, iTerm2 OSC
+     /// 1337) calls; without it those protocols cannot show PNG payloads. The Qt frontend uses QImage
+@@ -50,13 +63,8 @@ namespace
+                 // premultiplied alpha on 10.6 (straight alpha-last is unsupported for drawing); the
+                 // renderer blits image textures verbatim, so this is exact for opaque images and only
+                 // differs at the translucent edges of alpha PNGs — an acceptable minor fidelity gap.
+-                // Cast each flag to uint32_t before OR-ing to avoid the deprecated enum-enum
+-                // conversion, matching the CGBitmapContext usage in the view.
+                 vtbackend::Image::Data pixels(w * h * 4, 0);
+-                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+-                uint32_t const bitmapInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedLast)
+-                                            | static_cast<uint32_t>(kCGBitmapByteOrderDefault);
+-                CGContextRef ctx = CGBitmapContextCreate(pixels.data(), w, h, 8, w * 4, cs, bitmapInfo);
++                CGContextRef ctx = makeRgbaContext(pixels.data(), w, h);
+                 if (ctx)
+                 {
+                     CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat) w, (CGFloat) h), image);
+@@ -65,7 +73,6 @@ namespace
+                                                   vtbackend::Height::cast_from(h) };
+                     result = std::move(pixels);
+                 }
+-                CGColorSpaceRelease(cs);
+             }
+             CGImageRelease(image);
+         }
+@@ -136,6 +143,8 @@ vtbackend::Settings makeTerminalSettings(vtbackend::PageSize pageSize)
+     // "settled" (animationProgress == 1), so it renders via cell-color inversion at the
+     // correct position and the character under it stays visible.
+     settings.cursorMotionAnimationDuration = std::chrono::milliseconds { 0 };
++    // Command-click follows a link here, so Command is what shows one up under the pointer.
++    settings.linkFollowModifiers = vtbackend::Modifiers { vtbackend::Modifier::Super };
+     return settings;
+ }
+ 
+@@ -148,15 +157,26 @@ BackdropImage loadBackdropImage(std::filesystem::path const& file)
+         return nullptr;
+     CGImageSourceRef source = CGImageSourceCreateWithURL(url, nullptr);
+     CFRelease(url);
+-    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+-    if (source)
+-        CFRelease(source);
++    if (!source)
++        return nullptr;
++    // Decoded once and kept: it is drawn again at every new pane size. A 32-bit process does not cache
++    // by default.
++    void const* keys[] = { kCGImageSourceShouldCache };
++    void const* values[] = { kCFBooleanTrue };
++    CFDictionaryRef options = CFDictionaryCreate(
++        nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, options);
++    CFRelease(options);
++    CFRelease(source);
+     if (!image)
+         return nullptr;
+     return BackdropImage { image, [](void* decoded) { CGImageRelease(static_cast<CGImageRef>(decoded)); } };
+ }
+ 
+-PixelBuffer makeBackdrop(BackdropImage const& image, ImageSize surfaceSize, BackdropLook look)
++PixelBuffer makeBackdrop(BackdropImage const& image,
++                         ImageSize surfaceSize,
++                         vtbackend::RGBColor color,
++                         Background const& background)
+ {
+     auto* const source = static_cast<CGImageRef>(image.get());
+     auto const width = static_cast<size_t>(unbox(surfaceSize.width));
+@@ -167,29 +187,24 @@ PixelBuffer makeBackdrop(BackdropImage const& image, ImageSize surfaceSize, Back
+         return PixelBuffer {};
+ 
+     auto backdrop = PixelBuffer { static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
+-    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+-    uint32_t const bitmapInfo =
+-        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrderDefault);
+-    CGContextRef context =
+-        CGBitmapContextCreate(backdrop.data(), width, height, 8, width * 4, colorSpace, bitmapInfo);
+-    CGColorSpaceRelease(colorSpace);
++    CGContextRef context = makeRgbaContext(backdrop.data(), width, height);
+     if (!context)
+         return PixelBuffer {};
+ 
+     auto const surface = CGRectMake(0, 0, static_cast<CGFloat>(width), static_cast<CGFloat>(height));
+     CGContextSetBlendMode(context, kCGBlendModeCopy);
+     CGContextSetRGBFillColor(context,
+-                             static_cast<CGFloat>(look.background.red) / 255,
+-                             static_cast<CGFloat>(look.background.green) / 255,
+-                             static_cast<CGFloat>(look.background.blue) / 255,
+-                             static_cast<CGFloat>(look.backgroundOpacity));
++                             static_cast<CGFloat>(color.red) / 255,
++                             static_cast<CGFloat>(color.green) / 255,
++                             static_cast<CGFloat>(color.blue) / 255,
++                             static_cast<CGFloat>(background.opacity));
+     CGContextFillRect(context, surface);
+ 
+     auto const scale = std::max(surface.size.width / imageWidth, surface.size.height / imageHeight);
+     auto const drawnWidth = imageWidth * scale;
+     auto const drawnHeight = imageHeight * scale;
+     CGContextSetBlendMode(context, kCGBlendModeNormal);
+-    CGContextSetAlpha(context, static_cast<CGFloat>(look.imageOpacity));
++    CGContextSetAlpha(context, static_cast<CGFloat>(background.imageOpacity));
+     CGContextDrawImage(context,
+                        CGRectMake((surface.size.width - drawnWidth) / 2,
+                                   (surface.size.height - drawnHeight) / 2,
+diff --git a/src/contour_macos/EngineSetup.h b/src/contour_macos/EngineSetup.h
+index f92ca1578..a26ce2af3 100644
+--- a/src/contour_macos/EngineSetup.h
++++ b/src/contour_macos/EngineSetup.h
+@@ -30,21 +30,25 @@ using BackdropImage = std::shared_ptr<void>;
+ /// @return The image, or null if the file is not there or is not an image.
+ [[nodiscard]] BackdropImage loadBackdropImage(std::filesystem::path const& file);
+ 
+-/// What a pane shows behind its cells.
+-struct BackdropLook
++/// How a pane's default background is shown.
++struct Background
+ {
+-    vtbackend::RGBColor background; ///< The default background colour.
+-    float backgroundOpacity = 1.0f; ///< Its opacity, 0..1.
+-    float imageOpacity = 0.5f;      ///< The image's opacity over it, 0..1.
++    float opacity = 1.0f;            ///< Of the default background colour: 1 is opaque.
++    std::filesystem::path imageFile; ///< A picture over it, scaled to cover the pane; empty = none.
++    float imageOpacity = 0.5f;       ///< That picture's opacity over the colour, 0..1.
+ };
+ 
+-/// Composes a pane's backdrop: the background colour at its opacity, and the image over it at its
++/// Composes a pane's backdrop: the background colour at its opacity, and the picture over it at its
+ /// own, scaled to cover the surface and centred (what does not fit is cut off).
+-/// @param image The image; not null.
++/// @param image The picture; not null.
+ /// @param surfaceSize The pane's size in pixels.
+-/// @param look The colours and opacities.
++/// @param color The default background colour.
++/// @param background The two opacities.
+ /// @return The backdrop, premultiplied RGBA8 of the surface's size; empty if it could not be drawn.
+-[[nodiscard]] PixelBuffer makeBackdrop(BackdropImage const& image, ImageSize surfaceSize, BackdropLook look);
++[[nodiscard]] PixelBuffer makeBackdrop(BackdropImage const& image,
++                                       ImageSize surfaceSize,
++                                       vtbackend::RGBColor color,
++                                       Background const& background);
+ 
+ void seedTerminal(vtbackend::Terminal& terminal,
+                   vtbackend::ColorPalette const& palette,
+diff --git a/src/contour_macos/FindBarView.mm b/src/contour_macos/FindBarView.mm
+index 485de6799..a3209cfd4 100644
+--- a/src/contour_macos/FindBarView.mm
++++ b/src/contour_macos/FindBarView.mm
+@@ -79,6 +79,8 @@ CGFloat const StatusWidth = 96;
+ 
+     _field = [[NSSearchField alloc] initWithFrame:NSMakeRect(Margin, 4, MAX(x - 2 * Margin, 40), 19)];
+     [[_field cell] setControlSize:NSSmallControlSize];
++    // The field's action at every change, not after a pause in typing.
++    [[_field cell] setSendsSearchStringImmediately:YES];
+     [_field setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
+     [_field setDelegate:self];
+     [_field setTarget:self];
+@@ -133,13 +135,7 @@ CGFloat const StatusWidth = 96;
+ 
+ // --- the field ---
+ 
+-- (void)controlTextDidChange:(NSNotification*)note
+-{
+-    (void) note;
+-    [_delegate findBar:self didChangeText:[_field stringValue]];
+-}
+-
+-// The field's own action: its clear button, and Return, which doCommandBySelector: below takes first.
++// The field's action: at every change of its text, typed or cleared with its button.
+ - (void)fieldAction:(id)sender
+ {
+     (void) sender;
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index 0a62fe060..1b13e02e1 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -226,7 +226,7 @@ TerminalSession* bridge_create(int widthPx,
+                                std::move(callbacks),
+                                backend,
+                                palette,
+-                               TerminalSession::Background {
++                               Background {
+                                    .opacity = static_cast<float>(std::clamp(colors.opacity, 0.0, 1.0)),
+                                    .imageFile = colors.backgroundImage ? colors.backgroundImage : "",
+                                    .imageOpacity =
+@@ -351,11 +351,6 @@ void bridge_resize(TerminalSession* session, int widthPx, int heightPx)
+         ImageSize { vtbackend::Width::cast_from(widthPx), vtbackend::Height::cast_from(heightPx) });
+ }
+ 
+-double bridge_font_size(TerminalSession* session)
+-{
+-    return session->fontSize();
+-}
+-
+ void bridge_set_font_size(TerminalSession* session, double points)
+ {
+     session->setFontSize(points);
+@@ -387,6 +382,12 @@ void bridge_send_char(TerminalSession* session, uint32_t codepoint, uint32_t mod
+                                       std::chrono::steady_clock::now());
+ }
+ 
++void bridge_send_text(TerminalSession* session, char const* utf8Text, uint32_t modifiers)
++{
++    for (auto const codepoint: unicode::convert_to<char32_t>(std::string_view(utf8Text ? utf8Text : "")))
++        bridge_send_char(session, codepoint, modifiers);
++}
++
+ void bridge_set_preedit(TerminalSession* session, char const* utf8Text)
+ {
+     session->terminal().updateInputMethodPreeditString(utf8Text ? utf8Text : "");
+@@ -394,12 +395,12 @@ void bridge_set_preedit(TerminalSession* session, char const* utf8Text)
+ 
+ void bridge_cursor_rect(TerminalSession* session, int* x, int* y, int* width, int* height)
+ {
+-    auto const metrics = session->cellMetrics();
+-    auto const cursor = session->terminal().currentScreen().cursor().position;
+-    *x = metrics.margin + unbox(cursor.column) * metrics.width;
+-    *y = metrics.margin + unbox(cursor.line) * metrics.height;
+-    *width = metrics.width;
+-    *height = metrics.height;
++    auto const metrics = session->renderer().gridMetrics();
++    auto const topLeft = metrics.mapTopLeft(session->terminal().currentScreen().cursor().position);
++    *x = topLeft.x;
++    *y = topLeft.y;
++    *width = static_cast<int>(unbox(metrics.cellSize.width));
++    *height = static_cast<int>(unbox(metrics.cellSize.height));
+ }
+ 
+ // Every mouse handler ticks the terminal clock to now() before forwarding, exactly as the Qt
+@@ -411,24 +412,19 @@ void bridge_cursor_rect(TerminalSession* session, int* x, int* y, int* width, in
+ // reliably reaches the word/line-selection case. Ticking here is the whole fix — the engine's own
+ // _speedClicks logic then does word/line selection as designed; the frontend does not reimplement it.
+ 
++// The mouse and scroll functions take the terminal's lock, as the engine asks of a frontend: they read
++// and change what the parser thread writes (the grid under the pointer, the selection, the viewport).
++
+ int bridge_mouse_press(TerminalSession* session, int button, int x, int y, uint32_t modifiers)
+ {
+     auto& terminal = session->terminal();
+-    auto const chord = toKeyboardModifiers(modifiers).chord;
+-    auto const pixel = vtbackend::PixelCoordinate { { x }, { y } };
+-
++    auto const lock = std::scoped_lock { terminal };
+     terminal.tick(std::chrono::steady_clock::now());
+-
+-    // handleMouseSelection() reads the click position from _currentMousePosition, which the engine
+-    // updates ONLY on a mouse-move. The Qt frontend tracks hover so it is always current; we only
+-    // send moves while dragging, so on a plain click it was stale — the press anchored the selection
+-    // at the wrong cell (double-click landed on the wrong word entirely). Send a move to the click
+-    // position first so the press sees the right cell. This does not disturb double/triple-click: the
+-    // engine resets its speed-click counter only when the position CHANGES, and the repeated clicks of
+-    // a multi-click land on the same cell.
+-    auto const cell = session->pixelToCell(x, y);
+-    terminal.sendMouseMoveEvent(chord, cell, pixel, false);
+-    auto const taken = unbox(terminal.sendMousePressEvent(chord, toMouseButton(button), cell, pixel, false));
++    auto const taken = unbox(terminal.sendMousePressEvent(toKeyboardModifiers(modifiers).chord,
++                                                          toMouseButton(button),
++                                                          session->pixelToCell(x, y),
++                                                          vtbackend::PixelCoordinate { { x }, { y } },
++                                                          false));
+     if (button == BridgeMouse_Left)
+         adoptLinearSelection(terminal);
+     return taken ? 1 : 0;
+@@ -437,11 +433,12 @@ int bridge_mouse_press(TerminalSession* session, int button, int x, int y, uint3
+ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifiers)
+ {
+     auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
+     terminal.tick(std::chrono::steady_clock::now());
+-    // The engine derives the cell from the pixel position; pass a best-effort cell too.
+-    auto const cell = session->pixelToCell(x, y);
+-    terminal.sendMouseMoveEvent(
+-        toKeyboardModifiers(modifiers).chord, cell, vtbackend::PixelCoordinate { { x }, { y } }, false);
++    terminal.sendMouseMoveEvent(toKeyboardModifiers(modifiers).chord,
++                                session->pixelToCell(x, y),
++                                vtbackend::PixelCoordinate { { x }, { y } },
++                                false);
+     // A drag the engine had no selection for begins one here.
+     adoptLinearSelection(terminal);
+ }
+@@ -465,16 +462,20 @@ int bridge_drag_scroll(TerminalSession* session, int y)
+ 
+ void bridge_mouse_release(TerminalSession* session, int button, int x, int y, uint32_t modifiers)
+ {
+-    session->terminal().tick(std::chrono::steady_clock::now());
+-    session->terminal().sendMouseReleaseEvent(toKeyboardModifiers(modifiers).chord,
+-                                              toMouseButton(button),
+-                                              vtbackend::PixelCoordinate { { x }, { y } },
+-                                              false);
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    terminal.tick(std::chrono::steady_clock::now());
++    terminal.sendMouseReleaseEvent(toKeyboardModifiers(modifiers).chord,
++                                   toMouseButton(button),
++                                   vtbackend::PixelCoordinate { { x }, { y } },
++                                   false);
+ }
+ 
+ void bridge_mouse_leave(TerminalSession* session)
+ {
+-    session->terminal().sendMouseLeaveEvent();
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    terminal.sendMouseLeaveEvent();
+ }
+ 
+ void bridge_focus_in(TerminalSession* session)
+@@ -496,6 +497,7 @@ int bridge_mouse_wheel(TerminalSession* session, int x, int y, int lines, uint32
+     auto const pixel = vtbackend::PixelCoordinate { { x }, { y } };
+     auto const cell = session->pixelToCell(x, y);
+     auto const button = lines > 0 ? vtbackend::MouseButton::WheelUp : vtbackend::MouseButton::WheelDown;
++    auto const lock = std::scoped_lock { terminal };
+     terminal.tick(std::chrono::steady_clock::now());
+     auto taken = false;
+     for (auto i = 0; i < std::abs(lines); ++i)
+@@ -507,7 +509,9 @@ bool bridge_scroll(TerminalSession* session, int lines)
+ {
+     if (lines == 0)
+         return false;
+-    auto& vp = session->terminal().viewport();
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    auto& vp = terminal.viewport();
+     return lines > 0 ? vp.scrollUp(vtbackend::LineCount(lines))
+                      : vp.scrollDown(vtbackend::LineCount(-lines));
+ }
+@@ -529,6 +533,7 @@ void bridge_scroll_info(TerminalSession* session,
+ bool bridge_scroll_to(TerminalSession* session, int scrollOffset)
+ {
+     auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
+     auto const maxOffset = unbox(terminal.primaryScreen().historyLineCount());
+     auto const clamped = std::clamp(scrollOffset, 0, maxOffset);
+     return terminal.viewport().scrollTo(vtbackend::ScrollOffset(clamped));
+@@ -547,11 +552,11 @@ char* bridge_link_at(TerminalSession* session, int x, int y)
+     auto const lookup =
+         terminal.lookUpLinkAt(terminal.viewport().translateScreenToGridCoordinate(session->pixelToCell(x, y)));
+     // An application's own link, or a URL found in the text. A path printed there is not followed.
+-    auto const* const uri = lookup.hyperlink ? &lookup.hyperlink->uri
+-                            : lookup.target && lookup.target->kind == vtbackend::LinkKind::Url
+-                                ? &lookup.target->target
+-                                : nullptr;
+-    return uri && !uri->empty() ? strdup(uri->c_str()) : nullptr;
++    if (lookup.hyperlink && !lookup.hyperlink->uri.empty())
++        return strdup(lookup.hyperlink->uri.c_str());
++    if (lookup.target && lookup.target->kind == vtbackend::LinkKind::Url && !lookup.target->target.empty())
++        return strdup(lookup.target->target.c_str());
++    return nullptr;
+ }
+ 
+ // The searches walk the whole grid, which the parser thread writes: they take the terminal's lock.
+@@ -574,12 +579,16 @@ BridgeSearchStatus bridge_search_set(TerminalSession* session, char const* utf8P
+     return standOn(terminal, match);
+ }
+ 
+-BridgeSearchStatus bridge_search_step(TerminalSession* session, int direction)
++BridgeSearchStatus bridge_search_step(TerminalSession* session, char const* utf8Pattern, int direction)
+ {
++    auto text = unicode::convert_to<char32_t>(std::string_view(utf8Pattern ? utf8Pattern : ""));
++    if (text.empty())
++        return BridgeSearchStatus {};
++
+     auto& terminal = session->terminal();
+     auto const lock = std::scoped_lock { terminal };
+-    if (terminal.search().pattern.empty())
+-        return BridgeSearchStatus {};
++    // The terminal has one search pattern, and a double click sets it too: make it the bar's again.
++    (void) terminal.setNewSearchTerm(std::move(text), vtbackend::SearchOrigin::Typed);
+ 
+     auto const from = terminal.normalModeCursorPosition();
+     auto match = direction < 0 ? terminal.searchPrevMatch(from) : terminal.searchNextMatch(from);
+@@ -606,7 +615,9 @@ int bridge_has_selection(TerminalSession* session)
+ 
+ char* bridge_copy_selection(TerminalSession* session)
+ {
+-    std::string const text = session->terminal().extractSelectionText();
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    std::string const text = terminal.extractSelectionText();
+     if (text.empty())
+         return nullptr;
+     char* out = static_cast<char*>(std::malloc(text.size() + 1));
+@@ -627,7 +638,8 @@ void bridge_select_all(TerminalSession* session)
+     session->terminal().selectAll();
+ }
+ 
+-// Both change the grid the parser thread writes, so they take the terminal's lock.
++// Both change the grid the parser thread writes, so they take the terminal's lock. Terminal::rowsDropped()
++// drops the selection and has the frame redrawn.
+ 
+ void bridge_clear_to_start(TerminalSession* session)
+ {
+@@ -637,24 +649,24 @@ void bridge_clear_to_start(TerminalSession* session)
+         return;
+ 
+     auto& screen = terminal.primaryScreen();
+-    auto head = screen.cursor().position.line;
+-    while (head > vtbackend::LineOffset(0) && screen.isLineWrapped(head))
+-        --head;
+-    terminal.clearSelection();
++    auto const head =
++        std::max(vtbackend::LineOffset(0), screen.grid().logicalLineHead(screen.cursor().position.line));
+     terminal.rowsDropped(screen.dropRowsAbove(head));
+     (void) terminal.viewport().scrollToBottom();
+-    terminal.breakLoopAndRefreshRenderBuffer();
+ }
+ 
+ void bridge_clear_scrollback(TerminalSession* session)
+ {
+     auto& terminal = session->terminal();
+     auto const lock = std::scoped_lock { terminal };
+-    terminal.clearSelection();
+     terminal.primaryScreen().grid().clearHistory();
+     terminal.rowsDropped(vtbackend::LineCount(0));
+     (void) terminal.viewport().scrollToBottom();
+-    terminal.breakLoopAndRefreshRenderBuffer();
++}
++
++void bridge_refresh_backdrop(TerminalSession* session)
++{
++    session->updateBackdrop();
+ }
+ 
+ } // namespace contour_macos
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index 9292d9a89..388477974 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -162,9 +162,6 @@ uint8_t const* bridge_output_buffer(TerminalSession* session, int* outWidth, int
+ /// Resizes the render surface (and re-derives the page size). Call on the main thread.
+ void bridge_resize(TerminalSession* session, int widthPx, int heightPx);
+ 
+-/// The font size in effect, in points.
+-double bridge_font_size(TerminalSession* session);
+-
+ /// Changes the font size, in points, and refits the grid to the view, which keeps its size. Call with
+ /// the GL context current under the OpenGL backend. A size that cannot be used changes nothing.
+ void bridge_set_font_size(TerminalSession* session, double points);
+@@ -214,6 +211,9 @@ void bridge_send_key(TerminalSession* session, int bridgeKey, uint32_t modifiers
+ /// Sends a text codepoint (a printable character).
+ void bridge_send_char(TerminalSession* session, uint32_t codepoint, uint32_t modifiers);
+ 
++/// Sends UTF-8 text, a code point at a time, each with @p modifiers.
++void bridge_send_text(TerminalSession* session, char const* utf8Text, uint32_t modifiers);
++
+ /// Shows @p utf8Text at the cursor as the text an input method is composing; empty ends the composition.
+ void bridge_set_preedit(TerminalSession* session, char const* utf8Text);
+ 
+@@ -297,9 +297,10 @@ struct BridgeSearchStatus
+ /// there is none that way, the last one. An empty pattern ends the search (bridge_search_clear()).
+ BridgeSearchStatus bridge_search_set(TerminalSession* session, char const* utf8Pattern, int fromBottom);
+ 
+-/// Moves to the next match after (@p direction > 0) or before (@p direction < 0) the one the search
+-/// stands on, wrapping around at either end, and scrolls it into view.
+-BridgeSearchStatus bridge_search_step(TerminalSession* session, int direction);
++/// Moves to the next match of @p utf8Pattern after (@p direction > 0) or before (@p direction < 0) the
++/// one the search stands on, wrapping around at either end, and scrolls it into view. The pattern is
++/// given again because the terminal has only one, which a double click also sets.
++BridgeSearchStatus bridge_search_step(TerminalSession* session, char const* utf8Pattern, int direction);
+ 
+ /// Ends the search: no pattern, no highlighted matches.
+ void bridge_search_clear(TerminalSession* session);
+@@ -326,4 +327,8 @@ void bridge_clear_to_start(TerminalSession* session);
+ /// Drops the scrollback and leaves the screen as it is.
+ void bridge_clear_scrollback(TerminalSession* session);
+ 
++/// Fits the background picture, if there is one, to the view's present size. bridge_resize() does not:
++/// while the view is being resized, frames show the plain background colour until this is called.
++void bridge_refresh_backdrop(TerminalSession* session);
++
+ } // namespace contour_macos
+diff --git a/src/contour_macos/TerminalSession.cpp b/src/contour_macos/TerminalSession.cpp
+index ae16aa1e8..7ea83d30e 100644
+--- a/src/contour_macos/TerminalSession.cpp
++++ b/src/contour_macos/TerminalSession.cpp
+@@ -183,29 +183,21 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+                 // profile; Native is CoreText on Apple, which is what this port ships.
+                 vtrasterizer::createFontLocator(vtrasterizer::FontLocatorEngine::Native),
+                 vtrasterizer::Decorator::Underline,
+-                vtrasterizer::Decorator::CurlyUnderline }
++                vtrasterizer::Decorator::CurlyUnderline },
++    _background { std::move(background) },
++    _backgroundColor { colorPalette.defaultBackground }
+ {
+     // Build the chosen backend and keep a typed alias for backend-specific access. The renderer
+     // is handed the abstract RenderTarget and never learns which concrete backend it drives.
+-    auto const bg = colorPalette.defaultBackground;
+-    auto const backgroundOpacity = background.opacity;
+     if (_backend == RenderBackend::OpenGL)
+     {
+         auto gl = std::make_unique<GLRenderTarget>(surfaceSize);
+-        // The renderer paints only cells whose background differs from the default, so the backend
+-        // must clear to the theme's default background to establish it. Premultiplied by its opacity,
+-        // which is what the window server composites a surface that is not opaque as.
+-        gl->setClearColor(static_cast<float>(bg.red) / 255.f * backgroundOpacity,
+-                          static_cast<float>(bg.green) / 255.f * backgroundOpacity,
+-                          static_cast<float>(bg.blue) / 255.f * backgroundOpacity,
+-                          backgroundOpacity);
+         _gl = gl.get();
+         _renderTarget = std::move(gl);
+     }
+     else
+     {
+         auto sw = std::make_unique<SoftwareRenderTarget>(surfaceSize);
+-        sw->setDefaultBackground(bg.red, bg.green, bg.blue, backgroundOpacity);
+         _software = sw.get();
+         _renderTarget = std::move(sw);
+     }
+@@ -245,12 +237,9 @@ TerminalSession::TerminalSession(vtbackend::PageSize pageSize,
+     seedTerminal(*_terminal, colorPalette, _renderer.gridMetrics().cellSize);
+     _terminal->device().resizeScreen(_pageSize, _renderer.gridMetrics().cellSize * _pageSize);
+ 
+-    if (!background.imageFile.empty())
+-        _backdropImage = loadBackdropImage(background.imageFile);
+-    _backdropLook = BackdropLook { .background = bg,
+-                                   .backgroundOpacity = background.opacity,
+-                                   .imageOpacity = background.imageOpacity };
+-    updateBackdrop();
++    if (!_background.imageFile.empty())
++        _backdropImage = loadBackdropImage(_background.imageFile);
++    applyBackground();
+ }
+ 
+ TerminalSession::~TerminalSession()
+@@ -369,6 +358,13 @@ void TerminalSession::renderFrame()
+     // beginFrame() clears the surface for a new frame; it is a concrete-backend method (not on the
+     // abstract RenderTarget), so dispatch through the typed alias. For GL this requires the view's
+     // context to already be current (the view makes it current before calling us).
++    // An application may have changed the default background (OSC 11) since the last frame.
++    if (auto const color = _terminal->colorPalette().defaultBackground;
++        color.value() != _backgroundColor.value())
++    {
++        _backgroundColor = color;
++        applyBackground();
++    }
+     if (_software)
+         _software->beginFrame();
+     else if (_gl)
+@@ -383,15 +379,31 @@ void TerminalSession::resize(ImageSize newSurfaceSize)
+         return;
+     _surfaceSize = newSurfaceSize;
+     _renderTarget->setRenderSize(newSurfaceSize);
+-    updateBackdrop();
+     fitPageToSurface();
+ }
+ 
++// The renderer paints only cells whose background differs from the default, so the render target
++// starts each frame from the default: its colour, premultiplied by its opacity, which is what the
++// window server composites a surface that is not opaque as, or the backdrop composed from it.
++void TerminalSession::applyBackground()
++{
++    auto const color = _backgroundColor;
++    auto const opacity = _background.opacity;
++    if (_gl)
++        _gl->setClearColor(static_cast<float>(color.red) / 255.f * opacity,
++                           static_cast<float>(color.green) / 255.f * opacity,
++                           static_cast<float>(color.blue) / 255.f * opacity,
++                           opacity);
++    else if (_software)
++        _software->setDefaultBackground(color.red, color.green, color.blue, opacity);
++    updateBackdrop();
++}
++
+ void TerminalSession::updateBackdrop()
+ {
+     if (!_backdropImage)
+         return;
+-    auto backdrop = makeBackdrop(_backdropImage, _surfaceSize, _backdropLook);
++    auto backdrop = makeBackdrop(_backdropImage, _surfaceSize, _backgroundColor, _background);
+     if (_software)
+         _software->setBackdrop(std::move(backdrop));
+     else if (_gl)
+@@ -406,11 +418,6 @@ void TerminalSession::fitPageToSurface()
+     _terminal->resizeScreen(_pageSize, _renderer.gridMetrics().cellSize * _pageSize);
+ }
+ 
+-double TerminalSession::fontSize() const
+-{
+-    return _renderer.fontDescriptions().size.pt;
+-}
+-
+ void TerminalSession::setFontSize(double points)
+ {
+     if (!_renderer.setFontSize(text::FontSize { points }))
+diff --git a/src/contour_macos/TerminalSession.h b/src/contour_macos/TerminalSession.h
+index 5335b9254..b411110a2 100644
+--- a/src/contour_macos/TerminalSession.h
++++ b/src/contour_macos/TerminalSession.h
+@@ -63,14 +63,6 @@ class TerminalSession: public vtbackend::Terminal::Events
+         std::string knownHostsFile; ///< empty = ~/.ssh/known_hosts
+     };
+ 
+-    /// How the default background is shown.
+-    struct Background
+-    {
+-        float opacity = 1.0f;            ///< Of the default background colour: 1 is opaque.
+-        std::filesystem::path imageFile; ///< An image over it, scaled to fill the pane; empty = none.
+-        float imageOpacity = 0.5f;       ///< That image's opacity.
+-    };
+-
+     /// Which render backend the session drives. CPU composites into an RGBA8 buffer the view
+     /// blits as a CGImage; OpenGL draws into the view's GL context. The choice is fixed at
+     /// construction; the view sets up its presentation path to match renderBackend().
+@@ -139,8 +131,10 @@ class TerminalSession: public vtbackend::Terminal::Events
+     /// Call on the main thread when the view's pixel size changes.
+     void resize(ImageSize newSurfaceSize);
+ 
+-    /// The font size in effect, in points.
+-    [[nodiscard]] double fontSize() const;
++    /// Composes the background picture for the surface's present size and hands it to the render
++    /// target. resize() leaves that to its caller, who knows when a run of resizes is over: until then
++    /// a frame shows the plain colour. Nothing to do without a picture.
++    void updateBackdrop();
+ 
+     /// Changes the font size and refits the grid to the surface, which keeps its size: a bigger font
+     /// gives fewer columns and lines. Call on the main thread, with the GL context current if there is
+@@ -165,8 +159,8 @@ class TerminalSession: public vtbackend::Terminal::Events
+     [[nodiscard]] vtbackend::PageSize derivePageSize(ImageSize surfaceSize) const;
+     /// Gives the terminal the page that fits the surface at the current cell size.
+     void fitPageToSurface();
+-    /// Composes the background image for the surface's size and hands it to the render target.
+-    void updateBackdrop();
++    /// Gives the render target the default background: the colour it clears to, and the backdrop.
++    void applyBackground();
+ 
+     Callbacks _callbacks;
+     vtbackend::PageSize _pageSize;
+@@ -180,8 +174,9 @@ class TerminalSession: public vtbackend::Terminal::Events
+     GLRenderTarget* _gl = nullptr;
+     vtrasterizer::Renderer _renderer;
+     std::unique_ptr<vtbackend::Terminal> _terminal;
+-    BackdropImage _backdropImage; ///< Null without a background image.
+-    BackdropLook _backdropLook;
++    Background _background;
++    vtbackend::RGBColor _backgroundColor; ///< The default background as last given to the render target.
++    BackdropImage _backdropImage;         ///< Null without a background picture.
+ 
+     std::unique_ptr<std::thread> _readThread;
+     std::atomic<bool> _terminating { false };
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 82e03c7ca..fd1ff811a 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -3,6 +3,8 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include <contour_macos/SessionBridge.h>
++
+ @class TerminalSettings;
+ @class TerminalView;
+ 
+@@ -17,15 +19,6 @@
+ - (void)terminalViewTitleDidChange:(TerminalView*)view;
+ @end
+ 
+-// Where a search in a pane stands: on match `ordinal` (from 1, in reading order) of `total`, or on none.
+-typedef struct
+-{
+-    BOOL found;
+-    int ordinal;
+-    int total;
+-    BOOL atLeast; // counting stopped at a limit: there are at least `total` matches
+-} TerminalFindStatus;
+-
+ // An NSView that hosts one terminal session. It drives the render loop in -drawRect:, translates
+ // NSEvents into engine input, and marshals the session's parser-thread callbacks onto the main
+ // thread. It presents the frame one of two ways depending on the session's render backend: the CPU
+@@ -54,6 +47,9 @@ typedef struct
+     NSString* _markedText;   // what the input method is composing, or nil
+     NSEvent* _keyEvent;      // the key the input method is looking at (not retained)
+     BOOL _translucent;       // the default background is not opaque: the frames carry alpha
++    int _pointerColumn;      // the cell the pointer was last looked up at for a link, with Command
++    int _pointerRow;         //   held; -1 when not looked up
++    BOOL _pointerOnLink;     // what that lookup found
+     unsigned _buttonsWithApp; // the right and middle buttons (1 << BridgeMouseButton) whose press an
+                               // application took, and so gets the drags and the release of
+ }
+@@ -93,17 +89,17 @@ typedef struct
+ // Requests a repaint on the main thread (safe to call from any thread).
+ - (void)requestRedraw;
+ 
+-// The font size, in points. Setting it refits the grid to the pane, which keeps its size.
+-- (double)fontSize;
++// Sets the font size, in points, and refits the grid to the pane, which keeps its size.
+ - (void)setFontSize:(double)points;
+ 
+ // Find. Searches the scrollback and the screen for text, highlights the matches and scrolls the
+ // nearest one into view: the nearest at or before the match the search stood on, or the last one when
+ // fromBottom is YES or there is none that way. Empty text ends the search.
+-- (TerminalFindStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom;
++- (contour_macos::BridgeSearchStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom;
+ 
+-// Moves to the match after (direction > 0) or before the one the search stands on, wrapping around.
+-- (TerminalFindStatus)findStep:(int)direction;
++// Moves to the match of text after (direction > 0) or before the one the search stands on, wrapping
++// around.
++- (contour_macos::BridgeSearchStatus)findText:(NSString*)text step:(int)direction;
+ 
+ // Ends the search and unhighlights its matches.
+ - (void)endFind;
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index 4161fc63f..fe6c14970 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -264,16 +264,6 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     return accepted ? 1 : 0;
+ }
+ 
+-TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+-{
+-    TerminalFindStatus result;
+-    result.found = status.found != 0;
+-    result.ordinal = status.ordinal;
+-    result.total = status.total;
+-    result.atLeast = status.capped != 0;
+-    return result;
+-}
+-
+ } // namespace
+ 
+ @interface TerminalView ()
+@@ -295,10 +285,12 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ - (void)paste:(id)sender;
+ - (void)pasteSelection:(id)sender;
+ - (NSString*)linkAtPoint:(NSPoint)point;
++- (NSURL*)followableURLOfLink:(NSString*)link;
+ - (void)openLink:(NSString*)link;
+ - (void)openLinkFromMenu:(id)sender;
+ - (void)copyLinkFromMenu:(id)sender;
+ - (void)showLinkPointerAt:(NSPoint)point modifierFlags:(NSUInteger)flags;
++- (void)leaveWindow;
+ - (void)otherButton:(int)button down:(NSEvent*)event;
+ - (void)otherButton:(int)button dragged:(NSEvent*)event;
+ - (void)otherButton:(int)button up:(NSEvent*)event;
+@@ -366,6 +358,8 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+         settings->backgroundImage ? [settings->backgroundImage fileSystemRepresentation] : NULL;
+     colors.backgroundImageOpacity = settings->backgroundImageOpacity;
+     _translucent = settings->opacity < 1.0;
++    _pointerColumn = -1;
++    _pointerRow = -1;
+ 
+     // Parse "user@host[:port]" into a BridgeSshConfig. Empty destination => local shell.
+     contour_macos::BridgeSshConfig ssh;
+@@ -761,6 +755,29 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ // zoomed-away pane stays out. Only a pane still out of a window on the next turn of the run loop
+ // gives up its GL drawable (a surface left attached would linger over the window); one that is back
+ // only has its surface moved to its new place.
++// What only makes sense on screen ends when the view leaves its window, which it does while another
++// tab shows or another pane is zoomed: AppKit sends it no more events, and does not say goodbye.
++- (void)viewWillMoveToWindow:(NSWindow*)newWindow
++{
++    if (!newWindow && [self window])
++        [self leaveWindow];
++    [super viewWillMoveToWindow:newWindow];
++}
++
++- (void)leaveWindow
++{
++    [self stopDragScroll];
++    _buttonsWithApp = 0;
++    _pointerColumn = _pointerRow = -1;
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    [self setComposedText:nil];
++    contour_macos::bridge_mouse_leave(session);
++    if ([[self window] firstResponder] == self)
++        contour_macos::bridge_focus_out(session);
++}
++
+ - (void)viewDidMoveToWindow
+ {
+     [super viewDidMoveToWindow];
+@@ -1027,11 +1044,24 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+         }
+         contour_macos::bridge_resize(
+             session, static_cast<int>(newSize.width), static_cast<int>(newSize.height));
++        // The background picture is refitted once a live resize is over, not at each of its steps.
++        if (![self inLiveResize])
++            contour_macos::bridge_refresh_backdrop(session);
+         [self setNeedsDisplay:YES];
+     }
+     [self layoutScroller];
+ }
+ 
++- (void)viewDidEndLiveResize
++{
++    [super viewDidEndLiveResize];
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    contour_macos::bridge_refresh_backdrop(session);
++    [self setNeedsDisplay:YES];
++}
++
+ // --- input ---
+ 
+ // A key takes one of two ways. Text keys go to the input system, which composes them (dead keys, an
+@@ -1078,12 +1108,23 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+             contour_macos::bridge_send_key(session, special, mods);
+             return;
+         }
++        unichar const key = [ignoringMods characterAtIndex:0];
+         // Shift-Tab arrives as NSBackTabCharacter; the terminal knows it as Tab with Shift.
+-        if ([ignoringMods characterAtIndex:0] == NSBackTabCharacter)
++        if (key == NSBackTabCharacter)
+         {
+             contour_macos::bridge_send_char(session, '\t', mods | contour_macos::BridgeMod_Shift);
+             return;
+         }
++        // The keypad's Enter arrives as NSEnterCharacter, which is Ctrl-C to a terminal: it is Return.
++        if (key == NSEnterCharacter)
++        {
++            contour_macos::bridge_send_char(session, '\r', mods);
++            return;
++        }
++        // The other function keys (F13 and up, Help, Clear, ...) come as private-use characters, which
++        // mean nothing to the program at the other end.
++        if (key >= 0xF700 && key <= 0xF8FF)
++            return;
+     }
+ 
+     // With Option held, the key's own character: Option's composed one is for the input system.
+@@ -1093,23 +1134,8 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ - (void)sendText:(NSString*)text modifiers:(uint32_t)modifiers
+ {
+     TerminalSession* session = [self session];
+-    if (!session)
+-        return;
+-    NSUInteger const n = [text length];
+-    for (NSUInteger i = 0; i < n; ++i)
+-    {
+-        uint32_t c = [text characterAtIndex:i];
+-        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < n)
+-        {
+-            uint32_t const low = [text characterAtIndex:i + 1];
+-            if (low >= 0xDC00 && low <= 0xDFFF)
+-            {
+-                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+-                ++i;
+-            }
+-        }
+-        contour_macos::bridge_send_char(session, c, modifiers);
+-    }
++    if (session)
++        contour_macos::bridge_send_text(session, [text UTF8String], modifiers);
+ }
+ 
+ // --- NSTextInputClient ---
+@@ -1131,9 +1157,10 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ {
+     (void) replacementRange;
+     NSString* text = [string isKindOfClass:[NSAttributedString class]] ? [string string] : string;
++    // A key's own text keeps the key's modifiers, without Option, which went into composing it. Text
++    // that ends a composition has none: the key that ended it (Return, Control-C, ...) is not it.
++    uint32_t const mods = (_keyEvent && !_markedText) ? bridgeModifiers([_keyEvent modifierFlags]) : 0;
+     [self setComposedText:nil];
+-    // Option went into composing the text; it is not a modifier of the result.
+-    uint32_t const mods = _keyEvent ? bridgeModifiers([_keyEvent modifierFlags]) : 0;
+     [self sendText:text modifiers:mods & ~(uint32_t) contour_macos::BridgeMod_Alt];
+ }
+ 
+@@ -1245,19 +1272,33 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     return result;
+ }
+ 
+-// Hands a link to its handler: the browser, the mail program. A file is shown in the Finder rather than
+-// opened, since opening a program runs it and what a terminal prints is not to be trusted with that.
+-- (void)openLink:(NSString*)link
++// What a link may be handed to its handler as: nil for one that is not followed. Only the schemes the
++// engine itself finds in text are; an application's own link (OSC 8) may name any, and the system
++// would mount a share or start a remote session for some. A file must be on this machine.
++- (NSURL*)followableURLOfLink:(NSString*)link
+ {
+     NSURL* url = [NSURL URLWithString:link];
+     if (!url)
+         url = [NSURL URLWithString:[link stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
+-    if (!url)
++    if ([url isFileURL])
+     {
+-        NSBeep();
+-        return;
++        NSString* host = [url host];
++        BOOL const local = ![host length] || [host isEqualToString:@"localhost"]
++                           || [host caseInsensitiveCompare:[[NSProcessInfo processInfo] hostName]] == NSOrderedSame;
++        return local ? url : nil;
+     }
+-    if ([url isFileURL])
++    NSArray* schemes = [NSArray arrayWithObjects:@"http", @"https", @"ftp", @"mailto", nil];
++    return [schemes containsObject:[[url scheme] lowercaseString]] ? url : nil;
++}
++
++// Hands a link to its handler: the browser, the mail program. A file is shown in the Finder rather than
++// opened, since opening a program runs it.
++- (void)openLink:(NSString*)link
++{
++    NSURL* url = [self followableURLOfLink:link];
++    if (!url)
++        NSBeep();
++    else if ([url isFileURL])
+         [[NSWorkspace sharedWorkspace] selectFile:[url path] inFileViewerRootedAtPath:@""];
+     else
+         [[NSWorkspace sharedWorkspace] openURL:url];
+@@ -1270,17 +1311,34 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ 
+ - (void)copyLinkFromMenu:(id)sender
+ {
+-    NSPasteboard* pb = [NSPasteboard generalPasteboard];
+-    [pb clearContents];
+-    [pb setString:[sender representedObject] forType:NSPasteboardTypeString];
++    [self mainThreadCopyToClipboard:[sender representedObject]];
+ }
+ 
+-// With Command held over a link the pointer is a hand; else the I-beam.
++// With Command held over a link the pointer is a hand; else the I-beam. The link is looked up when the
++// pointer enters another cell, not at every move: the lookup scans a line of the screen.
+ - (void)showLinkPointerAt:(NSPoint)point modifierFlags:(NSUInteger)flags
+ {
+-    BOOL const onLink = (flags & NSCommandKeyMask) && NSPointInRect(point, [self visibleRect])
+-                        && [self linkAtPoint:point] != nil;
+-    [(onLink ? [NSCursor pointingHandCursor] : [NSCursor IBeamCursor]) set];
++    BOOL onLink = NO;
++    if ((flags & NSCommandKeyMask) && NSPointInRect(point, [self visibleRect]))
++    {
++        int cellWidth = 0, cellHeight = 0, margin = 0;
++        [self getCellWidth:&cellWidth height:&cellHeight margin:&margin];
++        int const column = cellWidth > 0 ? (int) point.x / cellWidth : 0;
++        int const row = cellHeight > 0 ? (int) point.y / cellHeight : 0;
++        if (column != _pointerColumn || row != _pointerRow)
++        {
++            _pointerColumn = column;
++            _pointerRow = row;
++            _pointerOnLink = [self linkAtPoint:point] != nil;
++        }
++        onLink = _pointerOnLink;
++    }
++    else
++        _pointerColumn = _pointerRow = -1;
++
++    NSCursor* shape = onLink ? [NSCursor pointingHandCursor] : [NSCursor IBeamCursor];
++    if ([NSCursor currentCursor] != shape)
++        [shape set];
+ }
+ 
+ - (void)flagsChanged:(NSEvent*)event
+@@ -1454,9 +1512,16 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     NSString* link = event ? [self linkAtPoint:[self convertPoint:[event locationInWindow] fromView:nil]] : nil;
+     if (link)
+     {
+-        NSMenuItem* open = [menu addItemWithTitle:@"Open Link" action:@selector(openLinkFromMenu:) keyEquivalent:@""];
++        // The target, so that what is opened is what was read: a link's text may say anything.
++        NSString* shown = [link length] > 60
++                              ? [[link substringToIndex:60] stringByAppendingString:[NSString stringWithUTF8String:"\xE2\x80\xA6"]]
++                              : link;
++        NSMenuItem* open = [menu addItemWithTitle:[@"Open " stringByAppendingString:shown]
++                                           action:@selector(openLinkFromMenu:)
++                                    keyEquivalent:@""];
+         [open setTarget:self];
+         [open setRepresentedObject:link];
++        [open setEnabled:[self followableURLOfLink:link] != nil];
+         NSMenuItem* copy = [menu addItemWithTitle:@"Copy Link" action:@selector(copyLinkFromMenu:) keyEquivalent:@""];
+         [copy setTarget:self];
+         [copy setRepresentedObject:link];
+@@ -1480,8 +1545,10 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+         return session && contour_macos::bridge_has_selection(session);
+     if ([item action] == @selector(clearToStart:) || [item action] == @selector(clearScrollback:))
+         return session && !contour_macos::bridge_is_alternate_screen(session);
++    if ([item action] == @selector(openLinkFromMenu:))
++        return [self followableURLOfLink:[item representedObject]] != nil;
+     if ([item action] == @selector(paste:))
+-        return session && [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString] != nil;
++        return session && [[[NSPasteboard generalPasteboard] types] containsObject:NSPasteboardTypeString];
+     return YES;
+ }
+ 
+@@ -1534,12 +1601,6 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ 
+ // --- font size ---
+ 
+-- (double)fontSize
+-{
+-    TerminalSession* session = [self session];
+-    return session ? contour_macos::bridge_font_size(session) : 0;
+-}
+-
+ - (void)setFontSize:(double)points
+ {
+     TerminalSession* session = [self session];
+@@ -1554,22 +1615,22 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ 
+ // --- find ---
+ 
+-- (TerminalFindStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom
++- (contour_macos::BridgeSearchStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom
+ {
+     TerminalSession* session = [self session];
+     if (!session)
+-        return findStatus(contour_macos::BridgeSearchStatus());
++        return contour_macos::BridgeSearchStatus();
+     [self setNeedsDisplay:YES];
+-    return findStatus(contour_macos::bridge_search_set(session, [text UTF8String], fromBottom));
++    return contour_macos::bridge_search_set(session, [text UTF8String], fromBottom);
+ }
+ 
+-- (TerminalFindStatus)findStep:(int)direction
++- (contour_macos::BridgeSearchStatus)findText:(NSString*)text step:(int)direction
+ {
+     TerminalSession* session = [self session];
+     if (!session)
+-        return findStatus(contour_macos::BridgeSearchStatus());
++        return contour_macos::BridgeSearchStatus();
+     [self setNeedsDisplay:YES];
+-    return findStatus(contour_macos::bridge_search_step(session, direction));
++    return contour_macos::bridge_search_step(session, [text UTF8String], direction);
+ }
+ 
+ - (void)endFind
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+index 65fbf7034..42bcbf8e1 100644
+--- a/src/contour_macos/TerminalWindowController.mm
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -100,8 +100,8 @@ void blurBehind(NSWindow* window, int radius)
+ - (void)updatePaneSurfaces;
+ - (void)updateTabBar;
+ - (void)showTabChange;
+-- (TerminalView*)findView;
+-- (void)showFindStatus:(TerminalFindStatus)status;
++- (BOOL)moveFindToActivePane;
++- (void)showFindStatus:(contour_macos::BridgeSearchStatus)status;
+ - (void)stepFind:(int)direction;
+ - (void)setFontSize:(double)points;
+ - (void)closeTabAtIndex:(int)index;
+@@ -279,14 +279,16 @@ void blurBehind(NSWindow* window, int radius)
+ 
+ - (void)closeSession:(uint64_t)session
+ {
++    // A pane of a tab that is not showing: what is on screen stays as it is, and so does the keyboard.
++    BOOL const showing = [[_views objectForKey:keyFor(session)] window] == _window;
+     int const panesLeft = contour_macos::workspace_close_session([self workspace], session);
+     [self discardPaneForSession:session];
+     if (panesLeft == 0)
+-    {
+         [_window close];
+-        return;
+-    }
+-    [self showTabChange];
++    else if (showing)
++        [self showTabChange];
++    else
++        [self updateTabBar];
+ }
+ 
+ // --- layout ---
+@@ -416,6 +418,13 @@ void blurBehind(NSWindow* window, int radius)
+         [_window setFrame:frame display:NO];
+         [_root setAutoresizesSubviews:YES];
+     }
++    // A bar that the window grew for and that goes away in full screen: the window comes back from
++    // full screen without the room it had made.
++    if (_fullScreen && !shown && *grew)
++    {
++        _savedWindowFrame.origin.y += height;
++        _savedWindowFrame.size.height -= height;
++    }
+     *grew = shown && resizesWindow;
+     [bar setHidden:!shown];
+     [self layoutContent];
+@@ -576,25 +585,27 @@ void blurBehind(NSWindow* window, int radius)
+ 
+ // --- find ---
+ 
+-// The pane the search runs in: the active one. A search left behind in another pane is ended.
+-- (TerminalView*)findView
++// The search runs in the active pane; one left behind in another pane is ended. Returns YES if it
++// was in the active pane already.
++- (BOOL)moveFindToActivePane
+ {
+     uint64_t const session = contour_macos::workspace_active_session([self workspace]);
+-    if (_findSession && _findSession != session)
++    BOOL const wasThere = _findSession == session;
++    if (!wasThere)
+         [[_views objectForKey:keyFor(_findSession)] endFind];
+     _findSession = session;
+-    return [self activeView];
++    return wasThere;
+ }
+ 
+-- (void)showFindStatus:(TerminalFindStatus)status
++- (void)showFindStatus:(contour_macos::BridgeSearchStatus)status
+ {
+     NSString* text = @"";
+     if (status.found)
+-        text = [NSString stringWithFormat:(status.atLeast ? @"%d of %d+" : @"%d of %d"), status.ordinal,
++        text = [NSString stringWithFormat:(status.capped ? @"%d of %d+" : @"%d of %d"), status.ordinal,
+                                           status.total];
+     else if ([[_findBar text] length])
+         text = @"No results";
+-    [_findBar setStatus:text found:status.found];
++    [_findBar setStatus:text found:status.found != 0];
+ }
+ 
+ - (void)showFindBar:(id)sender
+@@ -602,7 +613,8 @@ void blurBehind(NSWindow* window, int radius)
+     (void) sender;
+     [self setBar:_findBar shown:YES windowGrew:&_grewForFindBar];
+     [_findBar focus];
+-    [self showFindStatus:[[self findView] findText:[_findBar text] fromBottom:YES]];
++    (void) [self moveFindToActivePane];
++    [self showFindStatus:[[self activeView] findText:[_findBar text] fromBottom:YES]];
+ }
+ 
+ // Find Next and Find Previous open the bar when it is closed. In a pane other than the one last
+@@ -614,9 +626,9 @@ void blurBehind(NSWindow* window, int radius)
+         [self showFindBar:nil];
+         return;
+     }
+-    BOOL const samePane = _findSession == contour_macos::workspace_active_session([self workspace]);
+-    TerminalView* view = [self findView];
+-    [self showFindStatus:samePane ? [view findStep:direction] : [view findText:[_findBar text] fromBottom:YES]];
++    TerminalView* view = [self activeView];
++    [self showFindStatus:[self moveFindToActivePane] ? [view findText:[_findBar text] step:direction]
++                                                     : [view findText:[_findBar text] fromBottom:YES]];
+ }
+ 
+ - (void)findNext:(id)sender
+@@ -636,8 +648,8 @@ void blurBehind(NSWindow* window, int radius)
+ - (void)findBar:(FindBarView*)bar didChangeText:(NSString*)text
+ {
+     (void) bar;
+-    BOOL const samePane = _findSession == contour_macos::workspace_active_session([self workspace]);
+-    [self showFindStatus:[[self findView] findText:text fromBottom:!samePane]];
++    BOOL const wasThere = [self moveFindToActivePane];
++    [self showFindStatus:[[self activeView] findText:text fromBottom:!wasThere]];
+ }
+ 
+ - (void)findBar:(FindBarView*)bar didStep:(int)direction
+diff --git a/src/contour_macos/WorkspaceBridge.cpp b/src/contour_macos/WorkspaceBridge.cpp
+index 76eae3559..6a4cf2049 100644
+--- a/src/contour_macos/WorkspaceBridge.cpp
++++ b/src/contour_macos/WorkspaceBridge.cpp
+@@ -105,6 +105,12 @@ namespace
+         appendPreorder(*node.second(), out);
+     }
+ 
++    /// @return @p index brought into [0, count) by going around.
++    [[nodiscard]] constexpr int wrapped(int index, int count) noexcept
++    {
++        return (index % count + count) % count;
++    }
++
+     [[nodiscard]] std::vector<Pane*> leavesInOrder(Pane& root)
+     {
+         auto leaves = std::vector<Pane*> {};
+@@ -127,56 +133,35 @@ class Workspace
+         (void) _model.createTab(_window);
+     }
+ 
+-    [[nodiscard]] vtworkspace::Window const* windowModel() const noexcept
++    /// The one window, which the model keeps for as long as it lives, with or without tabs.
++    [[nodiscard]] vtworkspace::Window const& windowModel() const noexcept
+     {
+-        return _model.window(_window);
++        return *_model.window(_window);
+     }
+ 
+     /// The active tab, or nullptr once the last one is closed.
+-    [[nodiscard]] Tab* tab() const noexcept
+-    {
+-        auto const* const w = windowModel();
+-        return w ? w->activeTab() : nullptr;
+-    }
+-
+-    [[nodiscard]] Tab* tabAt(int index) const noexcept
+-    {
+-        auto const* const w = windowModel();
+-        return w ? w->tabAt(index) : nullptr;
+-    }
+-
+-    [[nodiscard]] int tabCount() const noexcept
+-    {
+-        auto const* const w = windowModel();
+-        return w ? w->tabCount() : 0;
+-    }
+-
+-    [[nodiscard]] int activeTabIndex() const noexcept
+-    {
+-        auto const* const w = windowModel();
+-        return w ? w->activeTabIndex() : -1;
+-    }
++    [[nodiscard]] Tab* tab() const noexcept { return windowModel().activeTab(); }
+ 
+     [[nodiscard]] uint64_t newTab() { return _model.createTab(_window)->activePane()->session().value; }
+ 
+     void selectTab(int index)
+     {
+-        if (auto const* const t = tabAt(index))
++        if (auto const* const t = windowModel().tabAt(index))
+             _model.activateTab(_window, t->id());
+     }
+ 
+     void cycleTab(int step)
+     {
+-        auto const count = tabCount();
++        auto const count = windowModel().tabCount();
+         if (count > 0)
+-            selectTab(((activeTabIndex() + step) % count + count) % count);
++            selectTab(wrapped(windowModel().activeTabIndex() + step, count));
+     }
+ 
+     [[nodiscard]] int closeTab(int index)
+     {
+-        if (auto const* const t = tabAt(index))
++        if (auto const* const t = windowModel().tabAt(index))
+             _model.closeTab(_window, t->id());
+-        return tabCount();
++        return windowModel().tabCount();
+     }
+ 
+     [[nodiscard]] uint64_t activeSession() const noexcept
+@@ -223,8 +208,7 @@ class Workspace
+         auto const leaves = leavesInOrder(*t->rootPane());
+         auto const count = static_cast<int>(leaves.size());
+         auto const current = static_cast<int>(std::ranges::find(leaves, t->activePane()) - leaves.begin());
+-        auto const next = ((current + step) % count + count) % count;
+-        _model.setActivePane(t->id(), leaves[static_cast<size_t>(next)]->id());
++        _model.setActivePane(t->id(), leaves[static_cast<size_t>(wrapped(current + step, count))]->id());
+         return activeSession();
+     }
+ 
+@@ -276,12 +260,12 @@ void workspace_destroy(Workspace* workspace)
+ 
+ int workspace_tab_count(Workspace const* workspace)
+ {
+-    return workspace->tabCount();
++    return workspace->windowModel().tabCount();
+ }
+ 
+ int workspace_active_tab(Workspace const* workspace)
+ {
+-    return workspace->activeTabIndex();
++    return workspace->windowModel().activeTabIndex();
+ }
+ 
+ uint64_t workspace_new_tab(Workspace* workspace)
+@@ -301,13 +285,13 @@ void workspace_cycle_tab(Workspace* workspace, int step)
+ 
+ uint64_t workspace_tab_session(Workspace const* workspace, int index)
+ {
+-    auto const* const t = workspace->tabAt(index);
++    auto const* const t = workspace->windowModel().tabAt(index);
+     return t ? t->activePane()->session().value : 0;
+ }
+ 
+ int workspace_tab_sessions(Workspace const* workspace, int index, uint64_t* out, int capacity)
+ {
+-    auto* const t = workspace->tabAt(index);
++    auto* const t = workspace->windowModel().tabAt(index);
+     if (!t)
+         return 0;
+     auto const leaves = leavesInOrder(*t->rootPane());

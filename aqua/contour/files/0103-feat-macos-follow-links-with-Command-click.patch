@@ -1,0 +1,213 @@
+From 77ea43f661eeda7b1713307a9f1aa8d009882f42 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 20:05:59 +0000
+Subject: [PATCH] feat(macos): follow links with Command-click
+
+A URL on the screen could only be selected and copied.
+
+Command-click on a link opens it, as in Terminal.app and iTerm2: an
+application's own hyperlink (OSC 8, as `ls --hyperlink` and many tools
+write them), or a URL the engine finds in the text there (http, https,
+ftp, mailto). The link goes to its handler through NSWorkspace. A
+`file://` link is shown in the Finder rather than opened: opening a
+program runs it, and what a terminal prints is not to be trusted with
+that. A file path printed as plain text, or a `file://` URL printed as
+text, is not followed; the engine confirms such a path through a probe
+service this frontend does not run.
+
+With Command held the pointer turns into a hand over a link. A right
+click on a link puts Open Link and Copy Link at the top of the context
+menu. Command-click anywhere else still starts a selection.
+
+bridge_link_at() asks the engine (Terminal::lookUpLinkAt) under the
+terminal's lock, as it reads the grid.
+
+Verified on the G5 (10.6.8) with injected clicks and NSWorkspace's two
+calls replaced by ones that log: a Command-click on
+"https://example.org/a?b=1" in a line of text asks to open exactly that;
+on OSC 8 link text, its target; on an OSC 8 file link, to show /etc/hosts
+in the Finder; next to a link, nothing. The context menu lists the link
+items only on a link. Not verified by sight: the hand pointer.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/SessionBridge.cpp | 15 +++++
+ src/contour_macos/SessionBridge.h   |  4 ++
+ src/contour_macos/TerminalView.mm   | 91 ++++++++++++++++++++++++++++-
+ 3 files changed, 109 insertions(+), 1 deletion(-)
+
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index 7e6e13cb7..9403fd94e 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -534,6 +534,21 @@ bool bridge_is_alternate_screen(TerminalSession* session)
+     return session->terminal().isAlternateScreen();
+ }
+ 
++char* bridge_link_at(TerminalSession* session, int x, int y)
++{
++    auto& terminal = session->terminal();
++    // The lookup reads the grid, which the parser thread writes.
++    auto const lock = std::scoped_lock { terminal };
++    auto const lookup =
++        terminal.lookUpLinkAt(terminal.viewport().translateScreenToGridCoordinate(session->pixelToCell(x, y)));
++    // An application's own link, or a URL found in the text. A path printed there is not followed.
++    auto const* const uri = lookup.hyperlink ? &lookup.hyperlink->uri
++                            : lookup.target && lookup.target->kind == vtbackend::LinkKind::Url
++                                ? &lookup.target->target
++                                : nullptr;
++    return uri && !uri->empty() ? strdup(uri->c_str()) : nullptr;
++}
++
+ // The searches walk the whole grid, which the parser thread writes: they take the terminal's lock.
+ 
+ BridgeSearchStatus bridge_search_set(TerminalSession* session, char const* utf8Pattern, int fromBottom)
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index 77b18922c..0c61bcdd3 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -274,6 +274,10 @@ bool bridge_scroll_to(TerminalSession* session, int scrollOffset);
+ /// scrollback of its own. A scrollbar should hide itself while this is true.
+ bool bridge_is_alternate_screen(TerminalSession* session);
+ 
++/// The link at view pixel (@p x, @p y): the target of an OSC 8 hyperlink there, or a URL in the text
++/// there. Returns a freshly malloc()'d UTF-8 C string (caller frees), or null where there is none.
++char* bridge_link_at(TerminalSession* session, int x, int y);
++
+ // --- find ---
+ 
+ /// Where a search stands.
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index fa27d2101..36030d1f9 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -293,6 +293,11 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ - (void)sendText:(NSString*)text modifiers:(uint32_t)modifiers;
+ - (void)setComposedText:(NSString*)text;
+ - (void)paste:(id)sender;
++- (NSString*)linkAtPoint:(NSPoint)point;
++- (void)openLink:(NSString*)link;
++- (void)openLinkFromMenu:(id)sender;
++- (void)copyLinkFromMenu:(id)sender;
++- (void)showLinkPointerAt:(NSPoint)point modifierFlags:(NSUInteger)flags;
+ - (void)otherButton:(int)button down:(NSEvent*)event;
+ - (void)otherButton:(int)button dragged:(NSEvent*)event;
+ - (void)otherButton:(int)button up:(NSEvent*)event;
+@@ -1187,6 +1192,16 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     if (!session)
+         return;
+     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    // Command-click follows a link, as in Terminal.app and iTerm2.
++    if ([event modifierFlags] & NSCommandKeyMask)
++    {
++        NSString* link = [self linkAtPoint:p];
++        if (link)
++        {
++            [self openLink:link];
++            return;
++        }
++    }
+     _mouseDownPoint = p;
+     _dragging = NO;
+     contour_macos::bridge_mouse_press(
+@@ -1194,6 +1209,69 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+     [self setNeedsDisplay:YES];
+ }
+ 
++// --- links ---
++
++// The target of the OSC 8 hyperlink at the point, or the URL in the text there; nil if neither.
++- (NSString*)linkAtPoint:(NSPoint)point
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return nil;
++    char* link = contour_macos::bridge_link_at(session, (int) point.x, (int) point.y);
++    if (!link)
++        return nil;
++    NSString* result = [NSString stringWithUTF8String:link];
++    free(link);
++    return result;
++}
++
++// Hands a link to its handler: the browser, the mail program. A file is shown in the Finder rather than
++// opened, since opening a program runs it and what a terminal prints is not to be trusted with that.
++- (void)openLink:(NSString*)link
++{
++    NSURL* url = [NSURL URLWithString:link];
++    if (!url)
++        url = [NSURL URLWithString:[link stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
++    if (!url)
++    {
++        NSBeep();
++        return;
++    }
++    if ([url isFileURL])
++        [[NSWorkspace sharedWorkspace] selectFile:[url path] inFileViewerRootedAtPath:@""];
++    else
++        [[NSWorkspace sharedWorkspace] openURL:url];
++}
++
++- (void)openLinkFromMenu:(id)sender
++{
++    [self openLink:[sender representedObject]];
++}
++
++- (void)copyLinkFromMenu:(id)sender
++{
++    NSPasteboard* pb = [NSPasteboard generalPasteboard];
++    [pb clearContents];
++    [pb setString:[sender representedObject] forType:NSPasteboardTypeString];
++}
++
++// With Command held over a link the pointer is a hand; else the I-beam.
++- (void)showLinkPointerAt:(NSPoint)point modifierFlags:(NSUInteger)flags
++{
++    BOOL const onLink = (flags & NSCommandKeyMask) && NSPointInRect(point, [self visibleRect])
++                        && [self linkAtPoint:point] != nil;
++    [(onLink ? [NSCursor pointingHandCursor] : [NSCursor IBeamCursor]) set];
++}
++
++- (void)flagsChanged:(NSEvent*)event
++{
++    NSWindow* window = [self window];
++    if (window)
++        [self showLinkPointerAt:[self convertPoint:[window mouseLocationOutsideOfEventStream] fromView:nil]
++                  modifierFlags:[event modifierFlags]];
++    [super flagsChanged:event];
++}
++
+ - (void)mouseDragged:(NSEvent*)event
+ {
+     // A drag is a move with the button held — this is what extends a mouse selection.
+@@ -1336,6 +1414,7 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+         return;
+     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+     contour_macos::bridge_mouse_move(session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
++    [self showLinkPointerAt:p modifierFlags:[event modifierFlags]];
+ }
+ 
+ - (void)mouseExited:(NSEvent*)event
+@@ -1355,8 +1434,18 @@ TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
+ // namesakes in the menu bar: this view for the Edit ones, the window's controller for the pane ones.
+ - (NSMenu*)menuForEvent:(NSEvent*)event
+ {
+-    (void) event;
+     NSMenu* menu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
++    NSString* link = event ? [self linkAtPoint:[self convertPoint:[event locationInWindow] fromView:nil]] : nil;
++    if (link)
++    {
++        NSMenuItem* open = [menu addItemWithTitle:@"Open Link" action:@selector(openLinkFromMenu:) keyEquivalent:@""];
++        [open setTarget:self];
++        [open setRepresentedObject:link];
++        NSMenuItem* copy = [menu addItemWithTitle:@"Copy Link" action:@selector(copyLinkFromMenu:) keyEquivalent:@""];
++        [copy setTarget:self];
++        [copy setRepresentedObject:link];
++        [menu addItem:[NSMenuItem separatorItem]];
++    }
+     [menu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""];
+     [menu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@""];
+     [menu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@""];
+-- 
+2.43.0
+

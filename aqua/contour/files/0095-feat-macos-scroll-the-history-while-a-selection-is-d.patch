@@ -1,0 +1,304 @@
+From de21f0d0dd51ade55ce79a97663cd5abe184cbd1 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 18:58:19 +0000
+Subject: [PATCH] feat(macos): scroll the history while a selection is dragged
+ past the pane's edge
+
+A selection being dragged stopped at the top or bottom row of the pane. The
+pointer could leave the window, but nothing scrolled, so text above or below
+what was on screen could not be reached in one drag.
+
+While the pointer is above or below the grid with the button held, the view
+now scrolls the history every 50 ms, by as many lines as the pointer is rows
+away from the grid, until the pointer is back inside or the button is
+released. It takes a timer because AppKit sends mouseDragged: only while the
+pointer moves.
+
+The selection follows through the engine's own path: whenever the viewport
+moves under a selection in the making, the engine extends it to where the
+pointer last was, which is the edge row at the pointer's column. A step that
+cannot scroll (top of the history, live bottom, alternate screen) changes
+nothing and asks for no redraw.
+
+How far outside the grid the pointer is, rowsOutsideGrid(), is a pure
+function, checked by the new headless contour_macos_mouse_selection_test.
+
+Verified on the G5 (10.6.8), GL and CPU renderers, with mouse events
+injected into the view: held 2 rows above the pane, a 100-line history
+scrolled by about 30 lines a second with the selection growing from the
+pointer's column; it stopped when the pointer came back in and on release,
+and scrolled back down with the pointer held below. Closing the pane and
+quitting in the middle of it are clean under NSZombieEnabled.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt           |  6 +++
+ src/contour_macos/MouseSelection.h         | 30 ++++++++++++
+ src/contour_macos/SessionBridge.cpp        | 18 ++++++++
+ src/contour_macos/SessionBridge.h          |  8 ++++
+ src/contour_macos/TerminalView.h           |  2 +
+ src/contour_macos/TerminalView.mm          | 29 ++++++++++++
+ src/contour_macos/mouse_selection_test.cpp | 54 ++++++++++++++++++++++
+ 7 files changed, 147 insertions(+)
+ create mode 100644 src/contour_macos/MouseSelection.h
+ create mode 100644 src/contour_macos/mouse_selection_test.cpp
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 92e1819e5..be25e762e 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -8,6 +8,7 @@
+ set(_header_files
+     EngineSetup.h
+     GLBaseline.h
++    MouseSelection.h
+     PixelBuffer.h
+     SessionBridge.h
+     SoftwareRenderTarget.h
+@@ -91,6 +92,11 @@ add_executable(contour_macos_themes_test themes_test.cpp)
+ target_link_libraries(contour_macos_themes_test PRIVATE contour_macos)
+ target_compile_options(contour_macos_themes_test PRIVATE ${_contour_macos_warn_opts})
+ 
++# Headless checks of when a mouse drag scrolls the history.
++add_executable(contour_macos_mouse_selection_test mouse_selection_test.cpp)
++target_link_libraries(contour_macos_mouse_selection_test PRIVATE contour_macos)
++target_compile_options(contour_macos_mouse_selection_test PRIVATE ${_contour_macos_warn_opts})
++
+ if(APPLE)
+     add_executable(contour_macos_render_test render_test.cpp)
+     target_link_libraries(contour_macos_render_test PRIVATE contour_macos)
+diff --git a/src/contour_macos/MouseSelection.h b/src/contour_macos/MouseSelection.h
+new file mode 100644
+index 000000000..70fd1e902
+--- /dev/null
++++ b/src/contour_macos/MouseSelection.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++namespace contour_macos
++{
++
++/// The rows of the grid as the view lays them out, in view pixels from its top.
++struct GridRows
++{
++    int top = 0;       ///< Where the first row starts.
++    int count = 0;     ///< How many rows there are.
++    int rowHeight = 1; ///< How tall each one is.
++};
++
++/// How far outside the grid a pointer is, in rows.
++/// @param rows The grid's rows.
++/// @param y The pointer's position, in view pixels from the view's top.
++/// @return 0 inside the grid, else the number of row heights the pointer is above it (negative) or
++///         below it (positive), counting a started one as whole.
++[[nodiscard]] constexpr int rowsOutsideGrid(GridRows rows, int y) noexcept
++{
++    auto const bottom = rows.top + rows.count * rows.rowHeight;
++    if (y < rows.top)
++        return -1 - (rows.top - 1 - y) / rows.rowHeight;
++    if (y >= bottom)
++        return 1 + (y - bottom) / rows.rowHeight;
++    return 0;
++}
++
++} // namespace contour_macos
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index d6193daf1..300a08374 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -4,6 +4,7 @@
+ // freely include the engine headers that use `id` as an identifier.
+ 
+ #include <contour_macos/EngineSetup.h>
++#include <contour_macos/MouseSelection.h>
+ #include <contour_macos/SessionBridge.h>
+ #include <contour_macos/Themes.h>
+ #include <contour_macos/TerminalSession.h>
+@@ -349,6 +350,23 @@ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifier
+                                            false);
+ }
+ 
++int bridge_drag_scroll(TerminalSession* session, int y)
++{
++    auto& terminal = session->terminal();
++    auto const metrics = session->cellMetrics();
++    auto const rows = rowsOutsideGrid(GridRows { .top = metrics.margin,
++                                                 .count = unbox(terminal.totalPageSize().lines),
++                                                 .rowHeight = std::max(1, metrics.height) },
++                                      y);
++    if (rows == 0 || !terminal.isSelectionInProgress())
++        return 0;
++
++    // The engine extends a selection in the making to where the pointer last was whenever the viewport
++    // moves under it.
++    (void) bridge_scroll(session, -rows);
++    return 1;
++}
++
+ void bridge_mouse_release(TerminalSession* session, int x, int y, uint32_t modifiers)
+ {
+     session->terminal().tick(std::chrono::steady_clock::now());
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index 618d34171..50d8b4c23 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -207,6 +207,14 @@ void bridge_send_char(TerminalSession* session, uint32_t codepoint, uint32_t mod
+ void bridge_mouse_press(TerminalSession* session, int x, int y, uint32_t modifiers);
+ void bridge_mouse_move(TerminalSession* session, int x, int y, uint32_t modifiers);
+ void bridge_mouse_release(TerminalSession* session, int x, int y, uint32_t modifiers);
++
++/// One step of scrolling the history under a selection being dragged, with the pointer at view pixel
++/// row @p y: above or below the grid, the viewport moves that way by as many lines as the pointer is
++/// rows away, and the selection follows to where the last bridge_mouse_move() put the pointer. Returns
++/// nonzero while the pointer is out there with a selection in the making, which is for as long as the
++/// caller should keep stepping.
++int bridge_drag_scroll(TerminalSession* session, int y);
++
+ void bridge_focus_in(TerminalSession* session);
+ void bridge_focus_out(TerminalSession* session);
+ 
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 0f6517d23..c3e24d973 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -37,6 +37,8 @@
+     id<TerminalViewDelegate> _delegate; // not retained
+     NSString* _paneTitle;
+     BOOL _shutDown;
++    CGFloat _dragY;          // the pointer's last y while dragging, in view coordinates
++    BOOL _dragScrolling;     // YES while dragScrollTick is scheduled
+ }
+ 
+ // Creates the session (spawning a shell, or connecting over SSH) sized to the given frame, with the
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index e115d516a..358d63041 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -29,6 +29,7 @@ namespace
+ using contour_macos::TerminalSession;
+ 
+ int const MinimumFrameDelayMs = 10;
++int const DragScrollIntervalMs = 50;
+ 
+ #if CONTOUR_USE_LIBDISPATCH
+ 
+@@ -273,6 +274,8 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+ - (int)drawFrameCPU;
+ - (int)drawFrameGL;
+ - (void)scheduleFrameAfter:(int)delayMs;
++- (void)dragScrollTick;
++- (void)stopDragScroll;
+ - (void)syncScroller;
+ - (void)scrollerAction:(NSScroller*)sender;
+ - (NSString*)titleFromWorkingDirectory:(NSString*)cwd;
+@@ -584,6 +587,7 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+         return;
+     _shutDown = YES;
+     [self scheduleFrameAfter:-1];
++    [self stopDragScroll];
+     contour_macos::bridge_terminate(static_cast<TerminalSession*>(_session));
+ }
+ 
+@@ -1015,13 +1019,38 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     if (!session)
+         return;
+     NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
++    _dragY = p.y;
+     contour_macos::bridge_mouse_move(
+         session, (int) p.x, (int) p.y, bridgeModifiers([event modifierFlags]));
+     [self setNeedsDisplay:YES];
++    if (!_dragScrolling)
++        [self dragScrollTick];
++}
++
++// A pointer held still outside the view sends no events, so a selection dragged past the top or bottom
++// edge scrolls the history on a timer for as long as the pointer stays there. The engine asks for the
++// redraw itself.
++- (void)dragScrollTick
++{
++    TerminalSession* session = [self session];
++    _dragScrolling = session && contour_macos::bridge_drag_scroll(session, (int) _dragY);
++    if (!_dragScrolling)
++        return;
++    [self performSelector:@selector(dragScrollTick)
++               withObject:nil
++               afterDelay:DragScrollIntervalMs / 1000.0
++                  inModes:[NSArray arrayWithObject:NSRunLoopCommonModes]];
++}
++
++- (void)stopDragScroll
++{
++    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(dragScrollTick) object:nil];
++    _dragScrolling = NO;
+ }
+ 
+ - (void)mouseUp:(NSEvent*)event
+ {
++    [self stopDragScroll];
+     TerminalSession* session = [self session];
+     if (!session)
+         return;
+diff --git a/src/contour_macos/mouse_selection_test.cpp b/src/contour_macos/mouse_selection_test.cpp
+new file mode 100644
+index 000000000..83bf162a4
+--- /dev/null
++++ b/src/contour_macos/mouse_selection_test.cpp
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Headless checks of when a mouse drag scrolls the history (rowsOutsideGrid). Needs no terminal and no
++// window server: run it over ssh. Exits non-zero on a failure.
++
++#include <contour_macos/MouseSelection.h>
++
++#include <cstdio>
++#include <cstdlib>
++#include <format>
++#include <string>
++
++#define MOUSE_SELECTION_TEST_REVISION 1
++
++using namespace contour_macos;
++
++namespace
++{
++int failures = 0;
++
++void expect(bool ok, std::string const& what)
++{
++    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
++    if (!ok)
++        ++failures;
++}
++
++void expectOutside(int y, int expected)
++{
++    auto const rows = GridRows { .top = 2, .count = 24, .rowHeight = 16 };
++    auto const actual = rowsOutsideGrid(rows, y);
++    expect(actual == expected, std::format("rowsOutsideGrid(y={}): {} (want {})", y, actual, expected));
++}
++} // namespace
++
++int main()
++{
++    std::printf("contour_macos_mouse_selection_test rev%d built %s %s\n",
++                MOUSE_SELECTION_TEST_REVISION,
++                __DATE__,
++                __TIME__);
++
++    expectOutside(2, 0);
++    expectOutside(385, 0);
++    expectOutside(386, 1);
++    expectOutside(401, 1);
++    expectOutside(402, 2);
++    expectOutside(1, -1);
++    expectOutside(-14, -1);
++    expectOutside(-15, -2);
++
++    std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
++    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
++}
+-- 
+2.43.0
+

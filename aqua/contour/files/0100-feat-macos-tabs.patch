@@ -1,0 +1,1021 @@
+From 8fa6d3c708274ee92b6938e9fcc7c8c5f3be0d37 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 19:46:58 +0000
+Subject: [PATCH] feat(macos): tabs
+
+A window had one set of split panes and nothing else; several shells
+meant several windows.
+
+A window now holds tabs, each with its own tree of split panes.
+vtworkspace's model already had tabs; WorkspaceBridge used one. It now
+exposes creating, selecting, cycling through and closing tabs, and its
+pane functions work on the active tab. Closing a tab's last pane closes
+the tab, and the last tab the window, as before.
+
+10.6 has no window tabs of its own, so the bar is ours (TabBarView): one
+equally wide tab per title, the active one raised, each with a close
+button. It shows only while the window has more than one tab. When it
+appears the window grows downwards by its height, so that the panes keep
+their size and the shells see no resize; where the window cannot grow
+(full screen, the bottom of the screen) the panes give up the room
+instead. It goes the same way.
+
+The window controller shows the active tab's panes; those of the other
+tabs stay alive outside the window, the way a zoomed-away pane does, and
+their shells keep running. A tab's title is its active pane's.
+
+Menus: Shell > New Tab (Cmd-T), which starts in the active pane's
+directory as a split does, and Close Tab (Option-Cmd-W; Cmd-W still
+closes the pane); Window > Select Next Tab (Cmd-}) and Select Previous
+Tab (Cmd-{), as in Terminal.app.
+
+Verified on the G5 (10.6.8), GL renderer: the headless workspace test
+covers the model side; in the app, tabs were opened, selected by menu and
+by clicking the bar, split, and closed by menu, close button and shell
+exit, with the window growing from 454 to 477 points with the second tab
+and back with the last but one. Closing a window with several tabs, and a
+shell exiting in a tab, are clean under NSZombieEnabled.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt              |   2 +
+ src/contour_macos/TabBarView.h                |  39 ++++
+ src/contour_macos/TabBarView.mm               | 221 ++++++++++++++++++
+ src/contour_macos/TerminalWindowController.h  |  21 +-
+ src/contour_macos/TerminalWindowController.mm | 152 +++++++++++-
+ src/contour_macos/WorkspaceBridge.cpp         | 139 +++++++++--
+ src/contour_macos/WorkspaceBridge.h           |  37 ++-
+ src/contour_macos/main.mm                     |  17 +-
+ src/contour_macos/workspace_test.cpp          |  48 +++-
+ 9 files changed, 633 insertions(+), 43 deletions(-)
+ create mode 100644 src/contour_macos/TabBarView.h
+ create mode 100644 src/contour_macos/TabBarView.mm
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index 149338fc0..a996d6c02 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -141,6 +141,7 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+ 
+     set(_app_headers
+         PreferencesController.h
++        TabBarView.h
+         TerminalSettings.h
+         TerminalView.h
+         TerminalWindowController.h
+@@ -149,6 +150,7 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+     )
+     set(_app_mm
+         "${CMAKE_CURRENT_SOURCE_DIR}/PreferencesController.mm"
++        "${CMAKE_CURRENT_SOURCE_DIR}/TabBarView.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/TerminalSettings.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/TerminalView.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/TerminalWindowController.mm"
+diff --git a/src/contour_macos/TabBarView.h b/src/contour_macos/TabBarView.h
+new file mode 100644
+index 000000000..e7ce9b9d5
+--- /dev/null
++++ b/src/contour_macos/TabBarView.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#import <AppKit/AppKit.h>
++
++@class TabBarView;
++
++// What the tab bar tells the window that shows it. Implemented by TerminalWindowController.
++@protocol TabBarViewDelegate
++// A tab was clicked.
++- (void)tabBar:(TabBarView*)bar didSelectTab:(NSInteger)index;
++// A tab's close button was clicked.
++- (void)tabBar:(TabBarView*)bar didCloseTab:(NSInteger)index;
++@end
++
++// The strip of tabs along the top of a terminal window: 10.6 has no window tabs of its own. It draws
++// one equally wide tab per title, the active one raised, each with a close button, and reports
++// clicks. It holds no state of the tabs beyond their titles; the window controller sets them from
++// the workspace model after every change.
++//
++// Manual retain-release Objective-C++ at C++98, like the other .mm files.
++@interface TabBarView: NSView
++{
++@private
++    NSArray* _titles;                  // NSString per tab
++    NSInteger _active;
++    NSInteger _pressedClose;           // the tab whose close button the mouse is held on, or -1
++    id<TabBarViewDelegate> _delegate;  // not retained
++}
++
++// The height the bar wants.
+++ (CGFloat)barHeight;
++
++- (void)setDelegate:(id<TabBarViewDelegate>)delegate;
++
++// Shows these tabs, with the one at index active.
++- (void)setTitles:(NSArray*)titles active:(NSInteger)active;
++
++@end
+diff --git a/src/contour_macos/TabBarView.mm b/src/contour_macos/TabBarView.mm
+new file mode 100644
+index 000000000..90ee57e7b
+--- /dev/null
++++ b/src/contour_macos/TabBarView.mm
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Objective-C++ (C++98, like the other .mm files).
++
++#import <contour_macos/TabBarView.h>
++
++#include <math.h>
++
++namespace
++{
++
++CGFloat const BarHeight = 23;
++CGFloat const CloseSize = 12;
++CGFloat const CloseInset = 8;
++CGFloat const TitleInset = 26;
++
++NSGradient* gradient(CGFloat top, CGFloat bottom)
++{
++    return [[[NSGradient alloc] initWithStartingColor:[NSColor colorWithCalibratedWhite:top alpha:1.0]
++                                          endingColor:[NSColor colorWithCalibratedWhite:bottom alpha:1.0]]
++        autorelease];
++}
++
++} // namespace
++
++@interface TabBarView ()
++- (void)windowKeyChanged:(NSNotification*)note;
++- (NSRect)rectOfTab:(NSInteger)index;
++- (NSRect)closeRectOfTab:(NSInteger)index;
++- (NSInteger)tabAtPoint:(NSPoint)point;
++@end
++
++@implementation TabBarView
++
+++ (CGFloat)barHeight
++{
++    return BarHeight;
++}
++
++- (id)initWithFrame:(NSRect)frame
++{
++    self = [super initWithFrame:frame];
++    if (!self)
++        return nil;
++    _titles = [[NSArray alloc] init];
++    _active = 0;
++    _pressedClose = -1;
++    return self;
++}
++
++- (void)dealloc
++{
++    [[NSNotificationCenter defaultCenter] removeObserver:self];
++    [_titles release];
++    [super dealloc];
++}
++
++- (void)setDelegate:(id<TabBarViewDelegate>)delegate
++{
++    _delegate = delegate;
++}
++
++- (void)setTitles:(NSArray*)titles active:(NSInteger)active
++{
++    if (active == _active && [titles isEqualToArray:_titles])
++        return;
++    [_titles release];
++    _titles = [titles copy];
++    _active = active;
++    _pressedClose = -1;
++    [self setNeedsDisplay:YES];
++}
++
++- (BOOL)mouseDownCanMoveWindow
++{
++    return NO;
++}
++
++// --- geometry ---
++
++- (NSRect)rectOfTab:(NSInteger)index
++{
++    NSInteger const count = (NSInteger) [_titles count];
++    NSRect const bounds = [self bounds];
++    if (count <= 0)
++        return NSZeroRect;
++    CGFloat const left = floor(bounds.size.width * index / count);
++    CGFloat const right = floor(bounds.size.width * (index + 1) / count);
++    return NSMakeRect(left, 0, right - left, bounds.size.height);
++}
++
++- (NSRect)closeRectOfTab:(NSInteger)index
++{
++    NSRect const tab = [self rectOfTab:index];
++    return NSMakeRect(NSMinX(tab) + CloseInset, floor(NSMidY(tab) - CloseSize / 2), CloseSize, CloseSize);
++}
++
++- (NSInteger)tabAtPoint:(NSPoint)point
++{
++    NSInteger const count = (NSInteger) [_titles count];
++    for (NSInteger i = 0; i < count; ++i)
++        if (NSPointInRect(point, [self rectOfTab:i]))
++            return i;
++    return -1;
++}
++
++// --- drawing ---
++
++- (void)drawRect:(NSRect)dirtyRect
++{
++    (void) dirtyRect;
++    NSRect const bounds = [self bounds];
++    BOOL const inKeyWindow = [[self window] isKeyWindow];
++
++    [gradient(inKeyWindow ? 0.62 : 0.80, inKeyWindow ? 0.55 : 0.74) drawInRect:bounds angle:-90];
++
++    NSMutableParagraphStyle* style = [[[NSMutableParagraphStyle alloc] init] autorelease];
++    [style setAlignment:NSCenterTextAlignment];
++    [style setLineBreakMode:NSLineBreakByTruncatingTail];
++    NSFont* font = [NSFont systemFontOfSize:[NSFont smallSystemFontSize]];
++    NSColor* edge = [NSColor colorWithCalibratedWhite:(inKeyWindow ? 0.35 : 0.55) alpha:1.0];
++
++    NSInteger const count = (NSInteger) [_titles count];
++    for (NSInteger i = 0; i < count; ++i)
++    {
++        NSRect const tab = [self rectOfTab:i];
++        BOOL const active = i == _active;
++        if (active)
++            [gradient(inKeyWindow ? 0.86 : 0.93, inKeyWindow ? 0.74 : 0.86) drawInRect:tab angle:-90];
++
++        [edge set];
++        if (i > 0)
++            NSRectFill(NSMakeRect(NSMinX(tab), 0, 1, tab.size.height));
++        if (!active)
++            NSRectFill(NSMakeRect(NSMinX(tab), tab.size.height - 1, tab.size.width, 1));
++
++        // The close button: a cross, on a disc while the mouse is held on it.
++        NSRect const closeRect = [self closeRectOfTab:i];
++        if (i == _pressedClose)
++        {
++            [[NSColor colorWithCalibratedWhite:0.35 alpha:1.0] set];
++            [[NSBezierPath bezierPathWithOvalInRect:closeRect] fill];
++        }
++        [(i == _pressedClose ? [NSColor whiteColor] : [NSColor colorWithCalibratedWhite:0.25 alpha:1.0]) set];
++        NSRect const cross = NSInsetRect(closeRect, 3.5, 3.5);
++        NSBezierPath* path = [NSBezierPath bezierPath];
++        [path moveToPoint:NSMakePoint(NSMinX(cross), NSMinY(cross))];
++        [path lineToPoint:NSMakePoint(NSMaxX(cross), NSMaxY(cross))];
++        [path moveToPoint:NSMakePoint(NSMinX(cross), NSMaxY(cross))];
++        [path lineToPoint:NSMakePoint(NSMaxX(cross), NSMinY(cross))];
++        [path setLineWidth:1.5];
++        [path stroke];
++
++        NSDictionary* attributes = [NSDictionary
++            dictionaryWithObjectsAndKeys:font, NSFontAttributeName, style, NSParagraphStyleAttributeName,
++                                         [NSColor colorWithCalibratedWhite:(active ? 0.0 : 0.2) alpha:1.0],
++                                         NSForegroundColorAttributeName, nil];
++        NSRect const titleRect = NSMakeRect(NSMinX(tab) + TitleInset, floor((tab.size.height - 14) / 2),
++                                            MAX(tab.size.width - 2 * TitleInset, 0), 14);
++        [[_titles objectAtIndex:i] drawInRect:titleRect withAttributes:attributes];
++    }
++
++    [edge set];
++    NSRectFill(NSMakeRect(0, 0, bounds.size.width, 1));
++}
++
++- (void)viewDidMoveToWindow
++{
++    [[NSNotificationCenter defaultCenter] removeObserver:self];
++    NSWindow* window = [self window];
++    if (!window)
++        return;
++    [[NSNotificationCenter defaultCenter] addObserver:self
++                                             selector:@selector(windowKeyChanged:)
++                                                 name:NSWindowDidBecomeKeyNotification
++                                               object:window];
++    [[NSNotificationCenter defaultCenter] addObserver:self
++                                             selector:@selector(windowKeyChanged:)
++                                                 name:NSWindowDidResignKeyNotification
++                                               object:window];
++}
++
++- (void)windowKeyChanged:(NSNotification*)note
++{
++    (void) note;
++    [self setNeedsDisplay:YES];
++}
++
++// --- mouse ---
++
++// A press on a tab selects it at once; a press on its close button closes it when the button is let
++// go over it.
++- (void)mouseDown:(NSEvent*)event
++{
++    NSPoint const point = [self convertPoint:[event locationInWindow] fromView:nil];
++    NSInteger const index = [self tabAtPoint:point];
++    if (index < 0)
++        return;
++    if (NSPointInRect(point, [self closeRectOfTab:index]))
++    {
++        _pressedClose = index;
++        [self setNeedsDisplay:YES];
++        return;
++    }
++    if (index != _active)
++        [_delegate tabBar:self didSelectTab:index];
++}
++
++- (void)mouseUp:(NSEvent*)event
++{
++    NSInteger const pressed = _pressedClose;
++    if (pressed < 0)
++        return;
++    _pressedClose = -1;
++    [self setNeedsDisplay:YES];
++    NSPoint const point = [self convertPoint:[event locationInWindow] fromView:nil];
++    if (NSPointInRect(point, [self closeRectOfTab:pressed]))
++        [_delegate tabBar:self didCloseTab:pressed];
++}
++
++@end
+diff --git a/src/contour_macos/TerminalWindowController.h b/src/contour_macos/TerminalWindowController.h
+index a7599e7a5..fc81d38e3 100644
+--- a/src/contour_macos/TerminalWindowController.h
++++ b/src/contour_macos/TerminalWindowController.h
+@@ -3,21 +3,28 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#import <contour_macos/TabBarView.h>
+ #import <contour_macos/TerminalSettings.h>
+ #import <contour_macos/TerminalView.h>
+ 
+-// Owns one terminal window and its split panes. The pane tree lives in vtworkspace's model (through
+-// WorkspaceBridge); the window shows it as nested NSSplitViews, rebuilt from the model whenever a
+-// pane is split, closed or zoomed. Each pane is a TerminalView with its own session.
++// Owns one terminal window, its tabs and their split panes. The tabs and each tab's pane tree live in
++// vtworkspace's model (through WorkspaceBridge). The window shows the active tab's panes as nested
++// NSSplitViews, rebuilt from the model whenever a pane is split, closed or zoomed or another tab is
++// selected, under a tab bar that is there while the window has more than one tab. Each pane is a
++// TerminalView with its own session; the panes of the other tabs stay alive outside the window.
+ //
+ // The controller is the window's delegate, so the pane/window menu actions (sent to the first
+ // responder) reach it through the responder chain. It keeps itself alive while its window is open.
+-@interface TerminalWindowController: NSObject <NSWindowDelegate, NSSplitViewDelegate, TerminalViewDelegate>
++@interface TerminalWindowController
++    : NSObject <NSWindowDelegate, NSSplitViewDelegate, TerminalViewDelegate, TabBarViewDelegate>
+ {
+ @private
+     TerminalSettings* _settings;
+     NSWindow* _window;
+-    NSView* _root;              // the window's content view; holds the layout's top view
++    NSView* _root;              // the window's content view: the tab bar above the pane area
++    TabBarView* _tabBar;        // hidden while there is one tab
++    NSView* _paneArea;          // holds the active tab's layout
++    BOOL _grewForTabBar;        // the window was made taller for the tab bar, to be undone with it
+     void* _workspace;           // contour_macos::Workspace* (owned)
+     NSMutableDictionary* _views; // session id (NSNumber) -> TerminalView
+     NSMutableDictionary* _hosts; // session id (NSNumber) -> the view placed in the layout
+@@ -31,6 +38,10 @@
+ + (BOOL)openWindowWithSettings:(TerminalSettings*)settings;
+ 
+ // Menu actions.
++- (void)newTab:(id)sender;
++- (void)closeTab:(id)sender;
++- (void)selectNextTab:(id)sender;
++- (void)selectPreviousTab:(id)sender;
+ - (void)splitVertically:(id)sender;
+ - (void)splitHorizontally:(id)sender;
+ - (void)closePane:(id)sender;
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+index ab735a1e7..8cadd57a2 100644
+--- a/src/contour_macos/TerminalWindowController.mm
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -71,6 +71,9 @@ NSNumber* keyFor(uint64_t session)
+                  into:(NSView*)parent
+                 frame:(NSRect)frame;
+ - (void)rebuildLayout;
++- (void)updateTabBar;
++- (void)showTabChange;
++- (void)closeTabAtIndex:(int)index;
+ - (void)focusActivePane;
+ - (void)updateWindowTitle;
+ - (void)splitWith:(int)split;
+@@ -119,6 +122,17 @@ NSNumber* keyFor(uint64_t session)
+     [_root setAutoresizesSubviews:YES];
+     [_window setContentView:_root];
+     [_window setDelegate:self];
++    _paneArea = [[NSView alloc] initWithFrame:frame];
++    [_paneArea setAutoresizesSubviews:YES];
++    [_paneArea setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
++    [_root addSubview:_paneArea];
++    _tabBar = [[TabBarView alloc] initWithFrame:NSMakeRect(0, frame.size.height - [TabBarView barHeight],
++                                                           frame.size.width, [TabBarView barHeight])];
++    [_tabBar setAutoresizingMask:NSViewWidthSizable | NSViewMinYMargin];
++    [_tabBar setDelegate:self];
++    [_tabBar setHidden:YES];
++    [_root addSubview:_tabBar];
++    _grewForTabBar = NO;
+ 
+     if (![self addPaneForSession:contour_macos::workspace_active_session([self workspace])
+                             size:frame.size
+@@ -136,6 +150,9 @@ NSNumber* keyFor(uint64_t session)
+     [self shutDownPanes];
+     [_window setDelegate:nil];
+     [_window release];
++    [_tabBar setDelegate:nil];
++    [_tabBar release];
++    [_paneArea release];
+     [_root release];
+     [_views release];
+     [_hosts release];
+@@ -218,8 +235,7 @@ NSNumber* keyFor(uint64_t session)
+         [_window close];
+         return;
+     }
+-    [self rebuildLayout];
+-    [self focusActivePane];
++    [self showTabChange];
+ }
+ 
+ // --- layout ---
+@@ -292,13 +308,13 @@ NSNumber* keyFor(uint64_t session)
+     (void) contour_macos::workspace_layout(workspace, &nodes[0], count);
+ 
+     _rebuilding = YES;
+-    NSArray* previous = [[[_root subviews] copy] autorelease];
++    NSArray* previous = [[[_paneArea subviews] copy] autorelease];
+     int index = 0;
+-    NSView* top = [self placeNodes:&nodes[0] count:count index:&index into:_root frame:[_root bounds]];
++    NSView* top = [self placeNodes:&nodes[0] count:count index:&index into:_paneArea frame:[_paneArea bounds]];
+     [top setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+ 
+-    // Panes left out of the layout (zoomed away) leave the window, as do the old split views. A pane
+-    // that was the root's only child has moved into the new tree and stays.
++    // Panes left out of the layout (zoomed away, or of another tab) leave the window, as do the old
++    // split views. A pane that was the area's only child has moved into the new tree and stays.
+     NSArray* hosts = [_hosts allValues];
+     for (NSUInteger i = 0; i < [hosts count]; ++i)
+     {
+@@ -309,7 +325,7 @@ NSNumber* keyFor(uint64_t session)
+     for (NSUInteger i = 0; i < [previous count]; ++i)
+     {
+         NSView* old = [previous objectAtIndex:i];
+-        if (old != top && [old superview] == _root)
++        if (old != top && [old superview] == _paneArea)
+             [old removeFromSuperview];
+     }
+     _rebuilding = NO;
+@@ -325,6 +341,54 @@ NSNumber* keyFor(uint64_t session)
+         }
+ }
+ 
++// Brings the tab bar in line with the workspace: its titles, the active tab, and whether it shows at
++// all (only with more than one tab). The bar takes its height from the window where the window can
++// grow downwards, so that the panes keep their size, and from the pane area where it cannot.
++- (void)updateTabBar
++{
++    Workspace* const workspace = [self workspace];
++    int const count = contour_macos::workspace_tab_count(workspace);
++    BOOL const shows = count > 1;
++    if (shows == [_tabBar isHidden])
++    {
++        CGFloat const height = [TabBarView barHeight];
++        NSRect frame = [_window frame];
++        BOOL const resizesWindow =
++            !_fullScreen
++            && (shows ? NSMinY(frame) - height >= NSMinY([[_window screen] visibleFrame]) : _grewForTabBar);
++        if (resizesWindow)
++        {
++            frame.origin.y -= shows ? height : -height;
++            frame.size.height += shows ? height : -height;
++            [_root setAutoresizesSubviews:NO];
++            [_window setFrame:frame display:NO];
++            [_root setAutoresizesSubviews:YES];
++        }
++        _grewForTabBar = shows && resizesWindow;
++        NSRect const content = [_root bounds];
++        [_tabBar setFrame:NSMakeRect(0, content.size.height - height, content.size.width, height)];
++        [_tabBar setHidden:!shows];
++        [_paneArea setFrame:NSMakeRect(0, 0, content.size.width, content.size.height - (shows ? height : 0))];
++    }
++
++    NSMutableArray* titles = [NSMutableArray arrayWithCapacity:(NSUInteger) count];
++    for (int i = 0; i < count; ++i)
++    {
++        TerminalView* view = [_views objectForKey:keyFor(contour_macos::workspace_tab_session(workspace, i))];
++        NSString* title = [view paneTitle];
++        [titles addObject:[title length] ? title : @"contour"];
++    }
++    [_tabBar setTitles:titles active:contour_macos::workspace_active_tab(workspace)];
++}
++
++// After the set of tabs or the active one changed: the bar, the panes shown, the keyboard.
++- (void)showTabChange
++{
++    [self updateTabBar];
++    [self rebuildLayout];
++    [self focusActivePane];
++}
++
+ - (void)focusActivePane
+ {
+     TerminalView* view = [self activeView];
+@@ -405,6 +469,77 @@ NSNumber* keyFor(uint64_t session)
+     [self focusActivePane];
+ }
+ 
++// --- tabs ---
++
++- (void)newTab:(id)sender
++{
++    (void) sender;
++    NSString* directory = [[self activeView] spawnDirectory];
++    uint64_t const session = contour_macos::workspace_new_tab([self workspace]);
++    if (![self addPaneForSession:session size:[_paneArea bounds].size workingDirectory:directory])
++    {
++        (void) contour_macos::workspace_close_session([self workspace], session);
++        NSBeep();
++    }
++    [self showTabChange];
++}
++
++- (void)closeTabAtIndex:(int)index
++{
++    Workspace* const workspace = [self workspace];
++    int const count = contour_macos::workspace_tab_sessions(workspace, index, NULL, 0);
++    if (count <= 0)
++        return;
++    std::vector<uint64_t> sessions(static_cast<size_t>(count));
++    (void) contour_macos::workspace_tab_sessions(workspace, index, &sessions[0], count);
++    int const tabsLeft = contour_macos::workspace_close_tab(workspace, index);
++    for (size_t i = 0; i < sessions.size(); ++i)
++        [self discardPaneForSession:sessions[i]];
++    if (tabsLeft == 0)
++    {
++        [_window close];
++        return;
++    }
++    [self showTabChange];
++}
++
++- (void)closeTab:(id)sender
++{
++    (void) sender;
++    [self closeTabAtIndex:contour_macos::workspace_active_tab([self workspace])];
++}
++
++- (void)selectNextTab:(id)sender
++{
++    (void) sender;
++    contour_macos::workspace_cycle_tab([self workspace], 1);
++    [self showTabChange];
++}
++
++- (void)selectPreviousTab:(id)sender
++{
++    (void) sender;
++    contour_macos::workspace_cycle_tab([self workspace], -1);
++    [self showTabChange];
++}
++
++// --- TabBarViewDelegate ---
++
++- (void)tabBar:(TabBarView*)bar didSelectTab:(NSInteger)index
++{
++    (void) bar;
++    contour_macos::workspace_select_tab([self workspace], (int) index);
++    [self showTabChange];
++}
++
++- (void)tabBar:(TabBarView*)bar didCloseTab:(NSInteger)index
++{
++    (void) bar;
++    [self closeTabAtIndex:(int) index];
++}
++
++// --- splits ---
++
+ - (void)splitVertically:(id)sender
+ {
+     (void) sender;
+@@ -544,6 +679,8 @@ NSNumber* keyFor(uint64_t session)
+         || action == @selector(selectPaneLeft:) || action == @selector(selectPaneRight:)
+         || action == @selector(selectPaneAbove:) || action == @selector(selectPaneBelow:))
+         return multiplePanes;
++    if (action == @selector(selectNextTab:) || action == @selector(selectPreviousTab:))
++        return contour_macos::workspace_tab_count(workspace) > 1;
+     return YES;
+ }
+ 
+@@ -569,6 +706,7 @@ NSNumber* keyFor(uint64_t session)
+ {
+     if (view == [self activeView])
+         [self updateWindowTitle];
++    [self updateTabBar];
+ }
+ 
+ // --- NSWindowDelegate ---
+diff --git a/src/contour_macos/WorkspaceBridge.cpp b/src/contour_macos/WorkspaceBridge.cpp
+index 2eac7e715..76eae3559 100644
+--- a/src/contour_macos/WorkspaceBridge.cpp
++++ b/src/contour_macos/WorkspaceBridge.cpp
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //
+-// Engine side of the split-pane bridge: one vtworkspace::SessionModel holding one window with one
+-// tab, whose pane tree the AppKit window controller mirrors with nested NSSplitViews.
++// Engine side of the tab and split-pane bridge: one vtworkspace::SessionModel holding one window. The
++// AppKit window controller shows its tabs as a tab bar and mirrors the active tab's pane tree with
++// nested NSSplitViews.
+ 
+ #include <contour_macos/WorkspaceBridge.h>
+ 
+@@ -115,18 +116,68 @@ namespace
+     }
+ } // namespace
+ 
+-/// One window's pane tree: a SessionModel with a single window and a single tab.
++/// One window's tabs and their pane trees: a SessionModel with a single window.
+ class Workspace
+ {
+   public:
+     Workspace():
+         _model { _events, [this] { return SessionId { _nextSession++ }; } },
+-        _window { _model.createWindow()->id() },
+-        _tab { _model.createTab(_window)->id() }
++        _window { _model.createWindow()->id() }
+     {
++        (void) _model.createTab(_window);
+     }
+ 
+-    [[nodiscard]] Tab* tab() const noexcept { return _model.findTab(_tab); }
++    [[nodiscard]] vtworkspace::Window const* windowModel() const noexcept
++    {
++        return _model.window(_window);
++    }
++
++    /// The active tab, or nullptr once the last one is closed.
++    [[nodiscard]] Tab* tab() const noexcept
++    {
++        auto const* const w = windowModel();
++        return w ? w->activeTab() : nullptr;
++    }
++
++    [[nodiscard]] Tab* tabAt(int index) const noexcept
++    {
++        auto const* const w = windowModel();
++        return w ? w->tabAt(index) : nullptr;
++    }
++
++    [[nodiscard]] int tabCount() const noexcept
++    {
++        auto const* const w = windowModel();
++        return w ? w->tabCount() : 0;
++    }
++
++    [[nodiscard]] int activeTabIndex() const noexcept
++    {
++        auto const* const w = windowModel();
++        return w ? w->activeTabIndex() : -1;
++    }
++
++    [[nodiscard]] uint64_t newTab() { return _model.createTab(_window)->activePane()->session().value; }
++
++    void selectTab(int index)
++    {
++        if (auto const* const t = tabAt(index))
++            _model.activateTab(_window, t->id());
++    }
++
++    void cycleTab(int step)
++    {
++        auto const count = tabCount();
++        if (count > 0)
++            selectTab(((activeTabIndex() + step) % count + count) % count);
++    }
++
++    [[nodiscard]] int closeTab(int index)
++    {
++        if (auto const* const t = tabAt(index))
++            _model.closeTab(_window, t->id());
++        return tabCount();
++    }
+ 
+     [[nodiscard]] uint64_t activeSession() const noexcept
+     {
+@@ -136,7 +187,8 @@ class Workspace
+ 
+     [[nodiscard]] uint64_t split(SplitState state)
+     {
+-        auto const* const leaf = _model.splitActivePane(_tab, state);
++        auto const* const t = tab();
++        auto const* const leaf = t ? _model.splitActivePane(t->id(), state) : nullptr;
+         return leaf ? leaf->session().value : 0;
+     }
+ 
+@@ -151,17 +203,15 @@ class Workspace
+ 
+     void activate(uint64_t session)
+     {
+-        auto const* const t = tab();
+-        if (!t)
+-            return;
+-        if (auto const* const leaf = t->rootPane()->findLeaf(SessionId { session }))
+-            _model.setActivePane(_tab, leaf->id());
++        auto const [window, owner, leaf] = _model.findSessionLeaf(SessionId { session });
++        if (window && owner && leaf)
++            _model.setActivePane(owner->id(), leaf->id());
+     }
+ 
+     [[nodiscard]] uint64_t focus(FocusDirection direction)
+     {
+-        if (tab())
+-            _model.focusDirection(_tab, direction);
++        if (auto const* const t = tab())
++            _model.focusDirection(t->id(), direction);
+         return activeSession();
+     }
+ 
+@@ -174,21 +224,22 @@ class Workspace
+         auto const count = static_cast<int>(leaves.size());
+         auto const current = static_cast<int>(std::ranges::find(leaves, t->activePane()) - leaves.begin());
+         auto const next = ((current + step) % count + count) % count;
+-        _model.setActivePane(_tab, leaves[static_cast<size_t>(next)]->id());
++        _model.setActivePane(t->id(), leaves[static_cast<size_t>(next)]->id());
+         return activeSession();
+     }
+ 
+     void setRatio(uint64_t splitPane, double ratio)
+     {
+-        if (tab())
+-            _model.setPaneRatio(_tab, PaneId { splitPane }, ratio);
++        if (auto const* const t = tab())
++            _model.setPaneRatio(t->id(), PaneId { splitPane }, ratio);
+     }
+ 
+     [[nodiscard]] bool toggleZoom()
+     {
+-        if (!tab())
++        auto const* const t = tab();
++        if (!t)
+             return false;
+-        _model.toggleActivePaneZoom(_tab);
++        _model.toggleActivePaneZoom(t->id());
+         return isZoomed();
+     }
+ 
+@@ -211,7 +262,6 @@ class Workspace
+     SilentModelEvents _events;
+     vtworkspace::SessionModel _model;
+     WindowId _window;
+-    TabId _tab;
+ };
+ 
+ Workspace* workspace_create()
+@@ -224,6 +274,55 @@ void workspace_destroy(Workspace* workspace)
+     delete workspace;
+ }
+ 
++int workspace_tab_count(Workspace const* workspace)
++{
++    return workspace->tabCount();
++}
++
++int workspace_active_tab(Workspace const* workspace)
++{
++    return workspace->activeTabIndex();
++}
++
++uint64_t workspace_new_tab(Workspace* workspace)
++{
++    return workspace->newTab();
++}
++
++void workspace_select_tab(Workspace* workspace, int index)
++{
++    workspace->selectTab(index);
++}
++
++void workspace_cycle_tab(Workspace* workspace, int step)
++{
++    workspace->cycleTab(step);
++}
++
++uint64_t workspace_tab_session(Workspace const* workspace, int index)
++{
++    auto const* const t = workspace->tabAt(index);
++    return t ? t->activePane()->session().value : 0;
++}
++
++int workspace_tab_sessions(Workspace const* workspace, int index, uint64_t* out, int capacity)
++{
++    auto* const t = workspace->tabAt(index);
++    if (!t)
++        return 0;
++    auto const leaves = leavesInOrder(*t->rootPane());
++    auto const writable = std::min(leaves.size(), static_cast<size_t>(std::max(capacity, 0)));
++    std::ranges::transform(std::span(leaves).first(writable), out, [](Pane const* leaf) {
++        return leaf->session().value;
++    });
++    return static_cast<int>(leaves.size());
++}
++
++int workspace_close_tab(Workspace* workspace, int index)
++{
++    return workspace->closeTab(index);
++}
++
+ uint64_t workspace_active_session(Workspace const* workspace)
+ {
+     return workspace->activeSession();
+diff --git a/src/contour_macos/WorkspaceBridge.h b/src/contour_macos/WorkspaceBridge.h
+index 0981f7c13..f863df463 100644
+--- a/src/contour_macos/WorkspaceBridge.h
++++ b/src/contour_macos/WorkspaceBridge.h
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ #pragma once
+ 
+-// Engine-free bridge to vtworkspace's split-pane model, for the Objective-C++ window controller.
++// Engine-free bridge to vtworkspace's tab and split-pane model, for the Objective-C++ window controller.
+ // Same rules as SessionBridge.h: included by .mm files that may be built at -std=gnu++98 (or by
+ // gcc-4.2), so it stays strictly C++98-clean and exposes only an opaque handle, plain enums and a
+ // plain struct.
+@@ -46,24 +46,51 @@ struct WorkspaceNode
+     double ratio;       ///< split nodes only: the first child's share of the extent
+ };
+ 
+-/// Creates a workspace holding one pane. Session ids are allocated by the workspace, from 1.
++/// Creates a workspace holding one tab with one pane. Session ids are allocated by the workspace,
++/// from 1. The pane functions below work on the active tab.
+ Workspace* workspace_create();
+ void workspace_destroy(Workspace* workspace);
+ 
++/// Number of tabs, or 0 once the last one is closed.
++int workspace_tab_count(Workspace const* workspace);
++
++/// Index of the active tab, or -1 once the last one is closed.
++int workspace_active_tab(Workspace const* workspace);
++
++/// Adds a tab holding one pane after the last tab and makes it active. Returns its pane's session id.
++uint64_t workspace_new_tab(Workspace* workspace);
++
++/// Makes tab @p index active. An index no tab has is ignored.
++void workspace_select_tab(Workspace* workspace, int index);
++
++/// Moves the active tab @p step places through the tabs, wrapping around.
++void workspace_cycle_tab(Workspace* workspace, int step);
++
++/// The session of tab @p index's active pane, or 0 if there is no such tab.
++uint64_t workspace_tab_session(Workspace const* workspace, int index);
++
++/// Writes the sessions of every pane of tab @p index to @p out, up to @p capacity. Returns their
++/// number, which may exceed @p capacity; 0 if there is no such tab.
++int workspace_tab_sessions(Workspace const* workspace, int index, uint64_t* out, int capacity);
++
++/// Closes tab @p index with all its panes. Returns the number of tabs left.
++int workspace_close_tab(Workspace* workspace, int index);
++
+ /// The session of the active pane, or 0 once the last pane is closed.
+ uint64_t workspace_active_session(Workspace const* workspace);
+ 
+-/// Number of panes, or 0 once the last pane is closed.
++/// Number of panes in the active tab, or 0 once the last tab is closed.
+ int workspace_pane_count(Workspace const* workspace);
+ 
+ /// Splits the active pane (a WorkspaceSplit value). The new pane becomes active and any zoom is
+ /// dropped. Returns the new pane's session id, or 0 if nothing was split.
+ uint64_t workspace_split(Workspace* workspace, int split);
+ 
+-/// Closes the pane showing @p session. Returns the number of panes left (0 = the last one closed).
++/// Closes the pane showing @p session, in whichever tab it is; a tab's last pane takes the tab with
++/// it. Returns the number of panes in the tab that is active afterwards (0 = no tab is left).
+ int workspace_close_session(Workspace* workspace, uint64_t session);
+ 
+-/// Makes the pane showing @p session active. Unknown sessions are ignored.
++/// Makes the pane showing @p session active in its tab. Unknown sessions are ignored.
+ void workspace_activate_session(Workspace* workspace, uint64_t session);
+ 
+ /// Moves the active pane to its neighbour in @p direction (a WorkspaceDirection value). Returns the
+diff --git a/src/contour_macos/main.mm b/src/contour_macos/main.mm
+index bec6960ea..35b687ce2 100644
+--- a/src/contour_macos/main.mm
++++ b/src/contour_macos/main.mm
+@@ -109,11 +109,11 @@ static NSString* functionKey(unichar key)
+     return [NSString stringWithCharacters:&key length:1];
+ }
+ 
+-// Builds a minimal standard menu bar: application menu (Quit), Shell (New/Split/Close), Edit
+-// (Copy/Paste/Select All), View (full screen, pane selection and zoom), Window. Actions without a
+-// target go to the first responder: the focused TerminalView implements copy:/paste:/selectAll:, and
+-// the pane and window actions reach the window's TerminalWindowController (its delegate) through the
+-// responder chain.
++// Builds a minimal standard menu bar: application menu (Quit), Shell (New Window/Tab, Split, Close),
++// Edit (Copy/Paste/Select All), View (full screen, pane selection and zoom), Window (tab selection).
++// Actions without a target go to the first responder: the focused TerminalView implements
++// copy:/paste:/selectAll:, and the tab, pane and window actions reach the window's
++// TerminalWindowController (its delegate) through the responder chain.
+ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+ {
+     NSMenu* menubar = [[NSMenu alloc] init];
+@@ -147,11 +147,13 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+                                                action:@selector(newWindow:)
+                                         keyEquivalent:@"n"];
+     [newItem setTarget:delegate];
++    addMenuItem(shellMenu, @"New Tab", @selector(newTab:), @"t", NSCommandKeyMask);
+     [shellMenu addItem:[NSMenuItem separatorItem]];
+     addMenuItem(shellMenu, @"Split Vertically", @selector(splitVertically:), @"d", NSCommandKeyMask);
+     addMenuItem(shellMenu, @"Split Horizontally", @selector(splitHorizontally:), @"D", NSCommandKeyMask);
+     [shellMenu addItem:[NSMenuItem separatorItem]];
+     addMenuItem(shellMenu, @"Close", @selector(closePane:), @"w", NSCommandKeyMask);
++    addMenuItem(shellMenu, @"Close Tab", @selector(closeTab:), @"w", NSCommandKeyMask | NSAlternateKeyMask);
+     addMenuItem(shellMenu, @"Close Window", @selector(closeWindow:), @"W", NSCommandKeyMask);
+     [shellMenu release];
+     [shellItem release];
+@@ -204,6 +206,11 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+     [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+     [windowMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+     [windowMenu addItem:[NSMenuItem separatorItem]];
++    // The shifted characters themselves, with Command alone: a key equivalent given as "]" with a Shift
++    // mask does not match the key press on 10.6.
++    addMenuItem(windowMenu, @"Select Next Tab", @selector(selectNextTab:), @"}", NSCommandKeyMask);
++    addMenuItem(windowMenu, @"Select Previous Tab", @selector(selectPreviousTab:), @"{", NSCommandKeyMask);
++    [windowMenu addItem:[NSMenuItem separatorItem]];
+     [windowMenu addItemWithTitle:@"Bring All to Front"
+                           action:@selector(arrangeInFront:)
+                    keyEquivalent:@""];
+diff --git a/src/contour_macos/workspace_test.cpp b/src/contour_macos/workspace_test.cpp
+index 269025558..0dfaa481e 100644
+--- a/src/contour_macos/workspace_test.cpp
++++ b/src/contour_macos/workspace_test.cpp
+@@ -11,7 +11,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#define WORKSPACE_TEST_REVISION 1
++#define WORKSPACE_TEST_REVISION 2
+ 
+ using namespace contour_macos;
+ 
+@@ -124,6 +124,52 @@ int main()
+     expect(workspace_active_session(ws) == 0, "no active session");
+     expect(layoutOf(ws).empty(), "an empty layout");
+     expect(workspace_split(ws, WorkspaceSplit_Stacked) == 0, "nothing left to split");
++    expect(workspace_tab_count(ws) == 0 && workspace_active_tab(ws) == -1, "no tab is left either");
++    workspace_destroy(ws);
++
++    // Tabs: each has its own pane tree; the pane functions work on the active one.
++    ws = workspace_create();
++    expect(workspace_tab_count(ws) == 1 && workspace_active_tab(ws) == 0, "a new workspace has one tab");
++    expect(workspace_split(ws, WorkspaceSplit_SideBySide) == 2, "tab 0: split, session 2");
++    expect(workspace_new_tab(ws) == 3, "a new tab holds session 3");
++    expect(workspace_tab_count(ws) == 2 && workspace_active_tab(ws) == 1, "... and is active, last");
++    expect(shapeOf(ws) == "3", "its layout is its one pane");
++    expect(workspace_pane_count(ws) == 1, "the pane count is the active tab's");
++    expect(workspace_split(ws, WorkspaceSplit_Stacked) == 4, "tab 1: split, session 4");
++    expect(workspace_tab_session(ws, 0) == 2 && workspace_tab_session(ws, 1) == 4, "each tab's active session");
++    expect(workspace_tab_session(ws, 2) == 0, "no such tab: session 0");
++
++    auto sessions = std::vector<uint64_t>(4);
++    expect(workspace_tab_sessions(ws, 0, sessions.data(), 4) == 2 && sessions[0] == 1 && sessions[1] == 2,
++           "tab 0 holds sessions 1 and 2");
++    expect(workspace_tab_sessions(ws, 1, sessions.data(), 1) == 2 && sessions[0] == 3,
++           "a short buffer gets the first, and the full count");
++    expect(workspace_tab_sessions(ws, 5, sessions.data(), 4) == 0, "no such tab: no sessions");
++
++    workspace_select_tab(ws, 0);
++    expect(workspace_active_tab(ws) == 0 && shapeOf(ws) == "S(1,2)", "back on tab 0, its layout intact");
++    workspace_select_tab(ws, 9);
++    expect(workspace_active_tab(ws) == 0, "selecting a tab that is not there changes nothing");
++    workspace_cycle_tab(ws, -1);
++    expect(workspace_active_tab(ws) == 1, "previous before tab 0 wraps to the last");
++    workspace_cycle_tab(ws, 1);
++    expect(workspace_active_tab(ws) == 0, "next after the last wraps to tab 0");
++
++    workspace_activate_session(ws, 3);
++    expect(workspace_active_tab(ws) == 0 && workspace_tab_session(ws, 1) == 3,
++           "activating a pane of another tab makes it that tab's, without switching tabs");
++    expect(workspace_close_session(ws, 4) == 2, "closing a pane of the other tab: the active tab still has 2");
++    expect(workspace_close_session(ws, 3) == 2 && workspace_tab_count(ws) == 1,
++           "closing that tab's last pane closes the tab");
++    expect(workspace_new_tab(ws) == 5 && workspace_new_tab(ws) == 6, "two more tabs");
++    expect(workspace_close_tab(ws, 1) == 2 && workspace_active_tab(ws) == 1 && workspace_active_session(ws) == 6,
++           "closing a tab before the active one keeps that one active");
++    expect(workspace_close_tab(ws, 1) == 1 && workspace_active_tab(ws) == 0 && shapeOf(ws) == "S(1,2)",
++           "closing the active, last tab activates its neighbour");
++    expect(workspace_close_tab(ws, 3) == 1, "closing a tab that is not there changes nothing");
++    expect(workspace_close_tab(ws, 0) == 0 && workspace_active_session(ws) == 0, "closing the last tab leaves none");
++    workspace_cycle_tab(ws, 1);
++    expect(workspace_active_tab(ws) == -1, "nothing to cycle through");
+     workspace_destroy(ws);
+ 
+     std::printf("%s: %d failure(s)\n", failures ? "FAILED" : "PASSED", failures);
+-- 
+2.43.0
+

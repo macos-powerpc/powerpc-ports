@@ -1,0 +1,849 @@
+From 190289511d1197588ca42d3f378602ca60a59ed1 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Wed, 30 Dec 2026 19:57:59 +0000
+Subject: [PATCH] feat(macos): find in the scrollback
+
+There was no way to search what had scrolled by. The engine can search,
+count and highlight; nothing in the frontend asked it to.
+
+Edit > Find (Cmd-F) opens a bar along the bottom of the window: a search
+field, where the search stands ("3 of 27", or "No results" in red), the
+two step buttons, and Done. Typing searches the active pane's scrollback
+and screen as you type, starting from the newest text, highlights every
+match and scrolls the nearest one into view. Return goes to the match
+before (older), Shift-Return and Find Next (Cmd-G) to the one after, Find
+Previous (Shift-Cmd-G) to the one before; both wrap around. Escape or Done
+closes the bar and takes the highlights away. The search follows the
+active pane: stepping in another pane starts it there and ends it in the
+one it was in.
+
+The bar takes its height from the window, like the tab bar, so opening it
+does not resize the shells; the two now share that code
+(-setBar:shown:windowGrew: and -layoutContent in the window controller).
+
+The bridge (bridge_search_set/step/clear) runs the engine's search the
+way upstream's find bar does: the vi cursor marks the match the search
+stands on, which is what the engine counts from and paints as the current
+match, and the wrap-around is done here, as the engine's own stepping
+stops at either end. These calls walk the whole grid, so they take the
+terminal's lock.
+
+Verified on the G5 (10.6.8), GL renderer, with injected keys and actions,
+on a 125-line history: "line 4" stands on 11 of 11 with the view scrolled
+to it, Return gives 10 of 11, Find Next 11 of 11 and then wraps to 1 of 11
+at the top; "line 49" gives 1 of 1 and "line 49x" No results; Escape
+closes the bar, removes the highlights and returns the window to its
+size. With tabs and splits, and closing the window with the bar open, it
+is clean under NSZombieEnabled.
+
+Assisted-by: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/contour_macos/CMakeLists.txt              |   2 +
+ src/contour_macos/FindBarView.h               |  47 +++++
+ src/contour_macos/FindBarView.mm              | 171 ++++++++++++++++++
+ src/contour_macos/SessionBridge.cpp           |  76 ++++++++
+ src/contour_macos/SessionBridge.h             |  23 +++
+ src/contour_macos/TerminalView.h              |  20 ++
+ src/contour_macos/TerminalView.mm             |  39 ++++
+ src/contour_macos/TerminalWindowController.h  |  20 +-
+ src/contour_macos/TerminalWindowController.mm | 171 +++++++++++++++---
+ src/contour_macos/main.mm                     |   5 +
+ 10 files changed, 544 insertions(+), 30 deletions(-)
+ create mode 100644 src/contour_macos/FindBarView.h
+ create mode 100644 src/contour_macos/FindBarView.mm
+
+diff --git a/src/contour_macos/CMakeLists.txt b/src/contour_macos/CMakeLists.txt
+index a996d6c02..5a1876e62 100644
+--- a/src/contour_macos/CMakeLists.txt
++++ b/src/contour_macos/CMakeLists.txt
+@@ -140,6 +140,7 @@ Empty = use the modern default OBJCXX compiler.")
+ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+ 
+     set(_app_headers
++        FindBarView.h
+         PreferencesController.h
+         TabBarView.h
+         TerminalSettings.h
+@@ -149,6 +150,7 @@ for the frontend's parser/SSH-thread -> main-thread callback marshaling." OFF)
+         WorkspaceBridge.h
+     )
+     set(_app_mm
++        "${CMAKE_CURRENT_SOURCE_DIR}/FindBarView.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/PreferencesController.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/TabBarView.mm"
+         "${CMAKE_CURRENT_SOURCE_DIR}/TerminalSettings.mm"
+diff --git a/src/contour_macos/FindBarView.h b/src/contour_macos/FindBarView.h
+new file mode 100644
+index 000000000..dc3bf6884
+--- /dev/null
++++ b/src/contour_macos/FindBarView.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#import <AppKit/AppKit.h>
++
++@class FindBarView;
++
++// What the find bar tells the window that shows it. Implemented by TerminalWindowController.
++@protocol FindBarViewDelegate
++// The text to look for changed (typed, pasted or cleared).
++- (void)findBar:(FindBarView*)bar didChangeText:(NSString*)text;
++// Another match is wanted: -1 the one before (towards older text), +1 the one after.
++- (void)findBar:(FindBarView*)bar didStep:(int)direction;
++// Escape or Done.
++- (void)findBarDidClose:(FindBarView*)bar;
++@end
++
++// The bar along the bottom of a terminal window that Edit > Find opens: a search field, the two
++// step buttons, where the search stands ("3 of 27"), and Done. It only reports what the user does;
++// the window controller runs the search in the active pane and sets the status.
++//
++// Manual retain-release Objective-C++ at C++98, like the other .mm files.
++@interface FindBarView: NSView <NSTextFieldDelegate>
++{
++@private
++    NSSearchField* _field;
++    NSSegmentedControl* _steps;
++    NSTextField* _status;
++    id<FindBarViewDelegate> _delegate; // not retained
++}
++
++// The height the bar wants.
+++ (CGFloat)barHeight;
++
++- (void)setDelegate:(id<FindBarViewDelegate>)delegate;
++
++// Puts the keyboard in the search field, with its text selected.
++- (void)focus;
++
++// What is in the search field.
++- (NSString*)text;
++
++// Shows where the search stands, in red when it stands on no match; the step buttons work only
++// while it stands on one.
++- (void)setStatus:(NSString*)status found:(BOOL)found;
++
++@end
+diff --git a/src/contour_macos/FindBarView.mm b/src/contour_macos/FindBarView.mm
+new file mode 100644
+index 000000000..325706861
+--- /dev/null
++++ b/src/contour_macos/FindBarView.mm
+@@ -0,0 +1,171 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Objective-C++ (C++98, like the other .mm files).
++
++#import <contour_macos/FindBarView.h>
++
++namespace
++{
++
++CGFloat const BarHeight = 28;
++CGFloat const Margin = 8;
++// Room for the resize box 10.6 draws in the window's bottom right corner.
++CGFloat const RightMargin = 20;
++CGFloat const DoneWidth = 62;
++CGFloat const StepsWidth = 58;
++CGFloat const StatusWidth = 96;
++
++} // namespace
++
++@interface FindBarView ()
++- (void)fieldAction:(id)sender;
++- (void)stepAction:(id)sender;
++- (void)doneAction:(id)sender;
++@end
++
++@implementation FindBarView
++
+++ (CGFloat)barHeight
++{
++    return BarHeight;
++}
++
++- (id)initWithFrame:(NSRect)frame
++{
++    self = [super initWithFrame:frame];
++    if (!self)
++        return nil;
++
++    CGFloat const width = frame.size.width;
++    CGFloat x = width - RightMargin - DoneWidth;
++
++    NSButton* done = [[NSButton alloc] initWithFrame:NSMakeRect(x, 4, DoneWidth, 20)];
++    [done setTitle:@"Done"];
++    [done setBezelStyle:NSRoundRectBezelStyle];
++    [[done cell] setControlSize:NSSmallControlSize];
++    [done setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
++    [done setTarget:self];
++    [done setAction:@selector(doneAction:)];
++    [done setAutoresizingMask:NSViewMinXMargin];
++    [self addSubview:done];
++    [done release];
++
++    x -= Margin + StepsWidth;
++    _steps = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(x, 3, StepsWidth, 22)];
++    [_steps setSegmentCount:2];
++    [_steps setLabel:[NSString stringWithUTF8String:"\xE2\x97\x80"] forSegment:0];
++    [_steps setLabel:[NSString stringWithUTF8String:"\xE2\x96\xB6"] forSegment:1];
++    [_steps setWidth:26 forSegment:0];
++    [_steps setWidth:26 forSegment:1];
++    [[_steps cell] setTrackingMode:NSSegmentSwitchTrackingMomentary];
++    [[_steps cell] setControlSize:NSSmallControlSize];
++    [[_steps cell] setToolTip:@"Previous match (older)" forSegment:0];
++    [[_steps cell] setToolTip:@"Next match (newer)" forSegment:1];
++    [_steps setTarget:self];
++    [_steps setAction:@selector(stepAction:)];
++    [_steps setAutoresizingMask:NSViewMinXMargin];
++    [self addSubview:_steps];
++
++    x -= Margin + StatusWidth;
++    _status = [[NSTextField alloc] initWithFrame:NSMakeRect(x, 7, StatusWidth, 14)];
++    [_status setEditable:NO];
++    [_status setSelectable:NO];
++    [_status setBezeled:NO];
++    [_status setDrawsBackground:NO];
++    [_status setAlignment:NSRightTextAlignment];
++    [_status setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
++    [_status setAutoresizingMask:NSViewMinXMargin];
++    [self addSubview:_status];
++
++    _field = [[NSSearchField alloc] initWithFrame:NSMakeRect(Margin, 4, MAX(x - 2 * Margin, 40), 19)];
++    [[_field cell] setControlSize:NSSmallControlSize];
++    [_field setFont:[NSFont systemFontOfSize:[NSFont smallSystemFontSize]]];
++    [_field setDelegate:self];
++    [_field setTarget:self];
++    [_field setAction:@selector(fieldAction:)];
++    [_field setAutoresizingMask:NSViewWidthSizable];
++    [self addSubview:_field];
++
++    return self;
++}
++
++- (void)dealloc
++{
++    [_field setDelegate:nil];
++    [_field release];
++    [_steps release];
++    [_status release];
++    [super dealloc];
++}
++
++- (void)setDelegate:(id<FindBarViewDelegate>)delegate
++{
++    _delegate = delegate;
++}
++
++- (void)focus
++{
++    [[self window] makeFirstResponder:_field];
++    [_field selectText:nil];
++}
++
++- (NSString*)text
++{
++    return [_field stringValue];
++}
++
++- (void)setStatus:(NSString*)status found:(BOOL)found
++{
++    [_status setStringValue:status];
++    [_status setTextColor:(found || ![status length]) ? [NSColor controlTextColor] : [NSColor redColor]];
++    [_steps setEnabled:found];
++}
++
++// --- the field ---
++
++- (void)controlTextDidChange:(NSNotification*)note
++{
++    (void) note;
++    [_delegate findBar:self didChangeText:[_field stringValue]];
++}
++
++// The field's own action: its clear button, and Return, which doCommandBySelector: below takes first.
++- (void)fieldAction:(id)sender
++{
++    (void) sender;
++    [_delegate findBar:self didChangeText:[_field stringValue]];
++}
++
++// Return steps to the match before, as a search that starts at the newest text wants; with Shift, to
++// the one after. Escape closes the bar.
++- (BOOL)control:(NSControl*)control textView:(NSTextView*)textView doCommandBySelector:(SEL)command
++{
++    (void) control;
++    (void) textView;
++    if (command == @selector(insertNewline:))
++    {
++        BOOL const shift = ([[NSApp currentEvent] modifierFlags] & NSShiftKeyMask) != 0;
++        [_delegate findBar:self didStep:shift ? 1 : -1];
++        return YES;
++    }
++    if (command == @selector(cancelOperation:))
++    {
++        [_delegate findBarDidClose:self];
++        return YES;
++    }
++    return NO;
++}
++
++- (void)stepAction:(id)sender
++{
++    (void) sender;
++    [_delegate findBar:self didStep:[_steps selectedSegment] == 0 ? -1 : 1];
++}
++
++- (void)doneAction:(id)sender
++{
++    (void) sender;
++    [_delegate findBarDidClose:self];
++}
++
++@end
+diff --git a/src/contour_macos/SessionBridge.cpp b/src/contour_macos/SessionBridge.cpp
+index b5ac921de..9a3a449b1 100644
+--- a/src/contour_macos/SessionBridge.cpp
++++ b/src/contour_macos/SessionBridge.cpp
+@@ -13,14 +13,18 @@
+ #include <vtbackend/screen/Terminal.hpp>
+ #include <vtrasterizer/FontDescriptions.hpp>
+ 
++#include <libunicode/convert.h>
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
+ namespace contour_macos
+ {
+@@ -71,6 +75,33 @@ namespace
+         }
+     }
+ 
++    /// The first cell of the page on display, scrollback included, and its last.
++    vtbackend::CellLocation searchTop(vtbackend::Terminal const& terminal)
++    {
++        return { .line = -boxed_cast<vtbackend::LineOffset>(terminal.displayedPage().historyLineCount()),
++                 .column = vtbackend::ColumnOffset(0) };
++    }
++
++    vtbackend::CellLocation searchBottom(vtbackend::Terminal const& terminal)
++    {
++        return { .line = boxed_cast<vtbackend::LineOffset>(terminal.pageSize().lines) - 1,
++                 .column = boxed_cast<vtbackend::ColumnOffset>(terminal.pageSize().columns) - 1 };
++    }
++
++    /// Stands the search on @p match, which is what the engine counts from, steps from and paints as
++    /// the current match: the vi cursor.
++    BridgeSearchStatus standOn(vtbackend::Terminal& terminal, std::optional<vtbackend::CellLocation> match)
++    {
++        if (!match)
++            return BridgeSearchStatus {};
++        terminal.moveNormalModeCursorTo(*match);
++        auto const tally = terminal.tallySearchMatches(*match);
++        return BridgeSearchStatus { .found = 1,
++                                    .ordinal = static_cast<int>(tally.ordinal),
++                                    .total = static_cast<int>(tally.total),
++                                    .capped = tally.exactness == vtbackend::TallyExactness::Capped ? 1 : 0 };
++    }
++
+     bool toEngineKey(int bridgeKey, vtbackend::Key& out)
+     {
+         switch (bridgeKey)
+@@ -493,6 +524,51 @@ bool bridge_is_alternate_screen(TerminalSession* session)
+     return session->terminal().isAlternateScreen();
+ }
+ 
++// The searches walk the whole grid, which the parser thread writes: they take the terminal's lock.
++
++BridgeSearchStatus bridge_search_set(TerminalSession* session, char const* utf8Pattern, int fromBottom)
++{
++    auto text = unicode::convert_to<char32_t>(std::string_view(utf8Pattern ? utf8Pattern : ""));
++    if (text.empty())
++    {
++        bridge_search_clear(session);
++        return BridgeSearchStatus {};
++    }
++
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    (void) terminal.setNewSearchTerm(std::move(text), vtbackend::SearchOrigin::Typed);
++    auto match = fromBottom ? std::nullopt : terminal.searchReverse(terminal.normalModeCursorPosition());
++    if (!match)
++        match = terminal.searchReverse(searchBottom(terminal));
++    return standOn(terminal, match);
++}
++
++BridgeSearchStatus bridge_search_step(TerminalSession* session, int direction)
++{
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    if (terminal.search().pattern.empty())
++        return BridgeSearchStatus {};
++
++    auto const from = terminal.normalModeCursorPosition();
++    auto match = direction < 0 ? terminal.searchPrevMatch(from) : terminal.searchNextMatch(from);
++    // Nothing further that way (at the very first cell the engine finds the match it stands on again).
++    if (!match || *match == from)
++        match = direction < 0 ? terminal.searchReverse(searchBottom(terminal))
++                              : terminal.search(searchTop(terminal));
++    return standOn(terminal, match);
++}
++
++void bridge_search_clear(TerminalSession* session)
++{
++    auto& terminal = session->terminal();
++    auto const lock = std::scoped_lock { terminal };
++    terminal.clearSearch();
++    // Nothing else repaints the matches away.
++    terminal.breakLoopAndRefreshRenderBuffer();
++}
++
+ int bridge_has_selection(TerminalSession* session)
+ {
+     return session->terminal().isSelectionAvailable() ? 1 : 0;
+diff --git a/src/contour_macos/SessionBridge.h b/src/contour_macos/SessionBridge.h
+index cb1b3ddbf..7178fc54e 100644
+--- a/src/contour_macos/SessionBridge.h
++++ b/src/contour_macos/SessionBridge.h
+@@ -267,6 +267,29 @@ bool bridge_scroll_to(TerminalSession* session, int scrollOffset);
+ /// scrollback of its own. A scrollbar should hide itself while this is true.
+ bool bridge_is_alternate_screen(TerminalSession* session);
+ 
++// --- find ---
++
++/// Where a search stands.
++struct BridgeSearchStatus
++{
++    int found;   ///< nonzero when the search stands on a match
++    int ordinal; ///< which match that is, from 1, in reading order
++    int total;   ///< how many matches there are
++    int capped;  ///< nonzero when counting stopped at a limit: there are at least @c total
++};
++
++/// Searches the scrollback and the screen for @p utf8Pattern and scrolls the nearest match into view:
++/// the nearest at or before the match the search stood on, or, with @p fromBottom nonzero or when
++/// there is none that way, the last one. An empty pattern ends the search (bridge_search_clear()).
++BridgeSearchStatus bridge_search_set(TerminalSession* session, char const* utf8Pattern, int fromBottom);
++
++/// Moves to the next match after (@p direction > 0) or before (@p direction < 0) the one the search
++/// stands on, wrapping around at either end, and scrolls it into view.
++BridgeSearchStatus bridge_search_step(TerminalSession* session, int direction);
++
++/// Ends the search: no pattern, no highlighted matches.
++void bridge_search_clear(TerminalSession* session);
++
+ // --- edit operations (for the Edit menu) ---
+ 
+ /// Nonzero while some text is selected.
+diff --git a/src/contour_macos/TerminalView.h b/src/contour_macos/TerminalView.h
+index 168d5f92a..0fd6ddccf 100644
+--- a/src/contour_macos/TerminalView.h
++++ b/src/contour_macos/TerminalView.h
+@@ -17,6 +17,15 @@
+ - (void)terminalViewTitleDidChange:(TerminalView*)view;
+ @end
+ 
++// Where a search in a pane stands: on match `ordinal` (from 1, in reading order) of `total`, or on none.
++typedef struct
++{
++    BOOL found;
++    int ordinal;
++    int total;
++    BOOL atLeast; // counting stopped at a limit: there are at least `total` matches
++} TerminalFindStatus;
++
+ // An NSView that hosts one terminal session. It drives the render loop in -drawRect:, translates
+ // NSEvents into engine input, and marshals the session's parser-thread callbacks onto the main
+ // thread. It presents the frame one of two ways depending on the session's render backend: the CPU
+@@ -83,6 +92,17 @@
+ // Requests a repaint on the main thread (safe to call from any thread).
+ - (void)requestRedraw;
+ 
++// Find. Searches the scrollback and the screen for text, highlights the matches and scrolls the
++// nearest one into view: the nearest at or before the match the search stood on, or the last one when
++// fromBottom is YES or there is none that way. Empty text ends the search.
++- (TerminalFindStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom;
++
++// Moves to the match after (direction > 0) or before the one the search stands on, wrapping around.
++- (TerminalFindStatus)findStep:(int)direction;
++
++// Ends the search and unhighlights its matches.
++- (void)endFind;
++
+ // Creates the scrollbar (an NSScroller docked to the right edge of container's bounds, tracking
+ // this view's height) and adds it to container, a sibling view of this one (NOT a subview of this
+ // view) sized to the full pane. Safe to call at most once.
+diff --git a/src/contour_macos/TerminalView.mm b/src/contour_macos/TerminalView.mm
+index 28dc0758e..947757f06 100644
+--- a/src/contour_macos/TerminalView.mm
++++ b/src/contour_macos/TerminalView.mm
+@@ -264,6 +264,16 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     return accepted ? 1 : 0;
+ }
+ 
++TerminalFindStatus findStatus(contour_macos::BridgeSearchStatus status)
++{
++    TerminalFindStatus result;
++    result.found = status.found != 0;
++    result.ordinal = status.ordinal;
++    result.total = status.total;
++    result.atLeast = status.capped != 0;
++    return result;
++}
++
+ } // namespace
+ 
+ @interface TerminalView ()
+@@ -1415,6 +1425,35 @@ int cbVerifySshHostkey(void* userData, char const* host, int port, char const* f
+     return [super resignFirstResponder];
+ }
+ 
++// --- find ---
++
++- (TerminalFindStatus)findText:(NSString*)text fromBottom:(BOOL)fromBottom
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return findStatus(contour_macos::BridgeSearchStatus());
++    [self setNeedsDisplay:YES];
++    return findStatus(contour_macos::bridge_search_set(session, [text UTF8String], fromBottom));
++}
++
++- (TerminalFindStatus)findStep:(int)direction
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return findStatus(contour_macos::BridgeSearchStatus());
++    [self setNeedsDisplay:YES];
++    return findStatus(contour_macos::bridge_search_step(session, direction));
++}
++
++- (void)endFind
++{
++    TerminalSession* session = [self session];
++    if (!session)
++        return;
++    contour_macos::bridge_search_clear(session);
++    [self setNeedsDisplay:YES];
++}
++
+ // --- Edit menu / standard first-responder actions ---
+ 
+ - (void)copy:(id)sender
+diff --git a/src/contour_macos/TerminalWindowController.h b/src/contour_macos/TerminalWindowController.h
+index fc81d38e3..4dd2726d7 100644
+--- a/src/contour_macos/TerminalWindowController.h
++++ b/src/contour_macos/TerminalWindowController.h
+@@ -3,6 +3,7 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#import <contour_macos/FindBarView.h>
+ #import <contour_macos/TabBarView.h>
+ #import <contour_macos/TerminalSettings.h>
+ #import <contour_macos/TerminalView.h>
+@@ -10,21 +11,29 @@
+ // Owns one terminal window, its tabs and their split panes. The tabs and each tab's pane tree live in
+ // vtworkspace's model (through WorkspaceBridge). The window shows the active tab's panes as nested
+ // NSSplitViews, rebuilt from the model whenever a pane is split, closed or zoomed or another tab is
+-// selected, under a tab bar that is there while the window has more than one tab. Each pane is a
+-// TerminalView with its own session; the panes of the other tabs stay alive outside the window.
++// selected, under a tab bar that is there while the window has more than one tab, and above the find
++// bar while that is open. Each pane is a TerminalView with its own session; the panes of the other
++// tabs stay alive outside the window.
+ //
+ // The controller is the window's delegate, so the pane/window menu actions (sent to the first
+ // responder) reach it through the responder chain. It keeps itself alive while its window is open.
+ @interface TerminalWindowController
+-    : NSObject <NSWindowDelegate, NSSplitViewDelegate, TerminalViewDelegate, TabBarViewDelegate>
++    : NSObject <NSWindowDelegate,
++                NSSplitViewDelegate,
++                TerminalViewDelegate,
++                TabBarViewDelegate,
++                FindBarViewDelegate>
+ {
+ @private
+     TerminalSettings* _settings;
+     NSWindow* _window;
+-    NSView* _root;              // the window's content view: the tab bar above the pane area
++    NSView* _root;              // the window's content view: tab bar, pane area, find bar, top down
+     TabBarView* _tabBar;        // hidden while there is one tab
+     NSView* _paneArea;          // holds the active tab's layout
++    FindBarView* _findBar;      // hidden until Edit > Find opens it
+     BOOL _grewForTabBar;        // the window was made taller for the tab bar, to be undone with it
++    BOOL _grewForFindBar;       // likewise for the find bar
++    uint64_t _findSession;      // the session of the pane the search is in, or 0
+     void* _workspace;           // contour_macos::Workspace* (owned)
+     NSMutableDictionary* _views; // session id (NSNumber) -> TerminalView
+     NSMutableDictionary* _hosts; // session id (NSNumber) -> the view placed in the layout
+@@ -38,6 +47,9 @@
+ + (BOOL)openWindowWithSettings:(TerminalSettings*)settings;
+ 
+ // Menu actions.
++- (void)showFindBar:(id)sender;
++- (void)findNext:(id)sender;
++- (void)findPrevious:(id)sender;
+ - (void)newTab:(id)sender;
+ - (void)closeTab:(id)sender;
+ - (void)selectNextTab:(id)sender;
+diff --git a/src/contour_macos/TerminalWindowController.mm b/src/contour_macos/TerminalWindowController.mm
+index 8cadd57a2..d0346461b 100644
+--- a/src/contour_macos/TerminalWindowController.mm
++++ b/src/contour_macos/TerminalWindowController.mm
+@@ -71,8 +71,14 @@ NSNumber* keyFor(uint64_t session)
+                  into:(NSView*)parent
+                 frame:(NSRect)frame;
+ - (void)rebuildLayout;
++- (void)setBar:(NSView*)bar shown:(BOOL)shown windowGrew:(BOOL*)grew;
++- (void)layoutContent;
++- (void)updatePaneSurfaces;
+ - (void)updateTabBar;
+ - (void)showTabChange;
++- (TerminalView*)findView;
++- (void)showFindStatus:(TerminalFindStatus)status;
++- (void)stepFind:(int)direction;
+ - (void)closeTabAtIndex:(int)index;
+ - (void)focusActivePane;
+ - (void)updateWindowTitle;
+@@ -133,6 +139,13 @@ NSNumber* keyFor(uint64_t session)
+     [_tabBar setHidden:YES];
+     [_root addSubview:_tabBar];
+     _grewForTabBar = NO;
++    _findBar = [[FindBarView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, [FindBarView barHeight])];
++    [_findBar setAutoresizingMask:NSViewWidthSizable | NSViewMaxYMargin];
++    [_findBar setDelegate:self];
++    [_findBar setHidden:YES];
++    [_root addSubview:_findBar];
++    _grewForFindBar = NO;
++    _findSession = 0;
+ 
+     if (![self addPaneForSession:contour_macos::workspace_active_session([self workspace])
+                             size:frame.size
+@@ -152,6 +165,8 @@ NSNumber* keyFor(uint64_t session)
+     [_window release];
+     [_tabBar setDelegate:nil];
+     [_tabBar release];
++    [_findBar setDelegate:nil];
++    [_findBar release];
+     [_paneArea release];
+     [_root release];
+     [_views release];
+@@ -217,6 +232,8 @@ NSNumber* keyFor(uint64_t session)
+     [[_views objectForKey:key] shutDown];
+     [_hosts removeObjectForKey:key];
+     [_views removeObjectForKey:key];
++    if (session == _findSession)
++        _findSession = 0;
+ }
+ 
+ - (void)shutDownPanes
+@@ -329,9 +346,13 @@ NSNumber* keyFor(uint64_t session)
+             [old removeFromSuperview];
+     }
+     _rebuilding = NO;
++    [self updatePaneSurfaces];
++}
+ 
+-    // A GL surface follows its view only when told, and a scrollbar may have moved into or out of the
+-    // window's resize corner: a pane moved to a new parent may keep its size.
++// A GL surface follows its view only when told, and a scrollbar may have moved into or out of the
++// window's resize corner: a pane that moved (to a new parent, or with the pane area) may keep its size.
++- (void)updatePaneSurfaces
++{
+     NSArray* views = [_views allValues];
+     for (NSUInteger i = 0; i < [views count]; ++i)
+         if ([[views objectAtIndex:i] window] == _window)
+@@ -341,35 +362,52 @@ NSNumber* keyFor(uint64_t session)
+         }
+ }
+ 
++// Shows or hides one of the bars around the pane area. A bar takes its height from the window where
++// the window can grow downwards, so that the panes keep their size and the shells see no resize, and
++// from the pane area where it cannot (full screen, the bottom of the screen). It gives it back the
++// same way.
++- (void)setBar:(NSView*)bar shown:(BOOL)shown windowGrew:(BOOL*)grew
++{
++    if (shown != [bar isHidden])
++        return;
++    CGFloat const height = NSHeight([bar frame]);
++    NSRect frame = [_window frame];
++    BOOL const resizesWindow =
++        !_fullScreen && (shown ? NSMinY(frame) - height >= NSMinY([[_window screen] visibleFrame]) : *grew);
++    if (resizesWindow)
++    {
++        frame.origin.y -= shown ? height : -height;
++        frame.size.height += shown ? height : -height;
++        [_root setAutoresizesSubviews:NO];
++        [_window setFrame:frame display:NO];
++        [_root setAutoresizesSubviews:YES];
++    }
++    *grew = shown && resizesWindow;
++    [bar setHidden:!shown];
++    [self layoutContent];
++}
++
++// The tab bar along the top, the find bar along the bottom, the panes in between.
++- (void)layoutContent
++{
++    NSRect const content = [_root bounds];
++    CGFloat const tabHeight = [TabBarView barHeight];
++    CGFloat const findHeight = [FindBarView barHeight];
++    CGFloat const top = [_tabBar isHidden] ? 0 : tabHeight;
++    CGFloat const bottom = [_findBar isHidden] ? 0 : findHeight;
++    [_tabBar setFrame:NSMakeRect(0, content.size.height - tabHeight, content.size.width, tabHeight)];
++    [_findBar setFrame:NSMakeRect(0, 0, content.size.width, findHeight)];
++    [_paneArea setFrame:NSMakeRect(0, bottom, content.size.width, content.size.height - top - bottom)];
++    [self updatePaneSurfaces];
++}
++
+ // Brings the tab bar in line with the workspace: its titles, the active tab, and whether it shows at
+-// all (only with more than one tab). The bar takes its height from the window where the window can
+-// grow downwards, so that the panes keep their size, and from the pane area where it cannot.
++// all (only with more than one tab).
+ - (void)updateTabBar
+ {
+     Workspace* const workspace = [self workspace];
+     int const count = contour_macos::workspace_tab_count(workspace);
+-    BOOL const shows = count > 1;
+-    if (shows == [_tabBar isHidden])
+-    {
+-        CGFloat const height = [TabBarView barHeight];
+-        NSRect frame = [_window frame];
+-        BOOL const resizesWindow =
+-            !_fullScreen
+-            && (shows ? NSMinY(frame) - height >= NSMinY([[_window screen] visibleFrame]) : _grewForTabBar);
+-        if (resizesWindow)
+-        {
+-            frame.origin.y -= shows ? height : -height;
+-            frame.size.height += shows ? height : -height;
+-            [_root setAutoresizesSubviews:NO];
+-            [_window setFrame:frame display:NO];
+-            [_root setAutoresizesSubviews:YES];
+-        }
+-        _grewForTabBar = shows && resizesWindow;
+-        NSRect const content = [_root bounds];
+-        [_tabBar setFrame:NSMakeRect(0, content.size.height - height, content.size.width, height)];
+-        [_tabBar setHidden:!shows];
+-        [_paneArea setFrame:NSMakeRect(0, 0, content.size.width, content.size.height - (shows ? height : 0))];
+-    }
++    [self setBar:_tabBar shown:count > 1 windowGrew:&_grewForTabBar];
+ 
+     NSMutableArray* titles = [NSMutableArray arrayWithCapacity:(NSUInteger) count];
+     for (int i = 0; i < count; ++i)
+@@ -469,6 +507,87 @@ NSNumber* keyFor(uint64_t session)
+     [self focusActivePane];
+ }
+ 
++// --- find ---
++
++// The pane the search runs in: the active one. A search left behind in another pane is ended.
++- (TerminalView*)findView
++{
++    uint64_t const session = contour_macos::workspace_active_session([self workspace]);
++    if (_findSession && _findSession != session)
++        [[_views objectForKey:keyFor(_findSession)] endFind];
++    _findSession = session;
++    return [self activeView];
++}
++
++- (void)showFindStatus:(TerminalFindStatus)status
++{
++    NSString* text = @"";
++    if (status.found)
++        text = [NSString stringWithFormat:(status.atLeast ? @"%d of %d+" : @"%d of %d"), status.ordinal,
++                                          status.total];
++    else if ([[_findBar text] length])
++        text = @"No results";
++    [_findBar setStatus:text found:status.found];
++}
++
++- (void)showFindBar:(id)sender
++{
++    (void) sender;
++    [self setBar:_findBar shown:YES windowGrew:&_grewForFindBar];
++    [_findBar focus];
++    [self showFindStatus:[[self findView] findText:[_findBar text] fromBottom:YES]];
++}
++
++// Find Next and Find Previous open the bar when it is closed. In a pane other than the one last
++// searched they start the search there.
++- (void)stepFind:(int)direction
++{
++    if ([_findBar isHidden])
++    {
++        [self showFindBar:nil];
++        return;
++    }
++    BOOL const samePane = _findSession == contour_macos::workspace_active_session([self workspace]);
++    TerminalView* view = [self findView];
++    [self showFindStatus:samePane ? [view findStep:direction] : [view findText:[_findBar text] fromBottom:YES]];
++}
++
++- (void)findNext:(id)sender
++{
++    (void) sender;
++    [self stepFind:1];
++}
++
++- (void)findPrevious:(id)sender
++{
++    (void) sender;
++    [self stepFind:-1];
++}
++
++// --- FindBarViewDelegate ---
++
++- (void)findBar:(FindBarView*)bar didChangeText:(NSString*)text
++{
++    (void) bar;
++    BOOL const samePane = _findSession == contour_macos::workspace_active_session([self workspace]);
++    [self showFindStatus:[[self findView] findText:text fromBottom:!samePane]];
++}
++
++- (void)findBar:(FindBarView*)bar didStep:(int)direction
++{
++    (void) bar;
++    [self stepFind:direction];
++}
++
++- (void)findBarDidClose:(FindBarView*)bar
++{
++    (void) bar;
++    [[_views objectForKey:keyFor(_findSession)] endFind];
++    _findSession = 0;
++    [self setBar:_findBar shown:NO windowGrew:&_grewForFindBar];
++    [self focusActivePane];
++}
++
+ // --- tabs ---
+ 
+ - (void)newTab:(id)sender
+diff --git a/src/contour_macos/main.mm b/src/contour_macos/main.mm
+index 35b687ce2..8e4eab72c 100644
+--- a/src/contour_macos/main.mm
++++ b/src/contour_macos/main.mm
+@@ -166,6 +166,11 @@ static void installMainMenu(NSApplication* app, ContourAppDelegate* delegate)
+     [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+     [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+     [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
++    [editMenu addItem:[NSMenuItem separatorItem]];
++    addMenuItem(editMenu, [NSString stringWithUTF8String:"Find\xE2\x80\xA6"], @selector(showFindBar:), @"f",
++                NSCommandKeyMask);
++    addMenuItem(editMenu, @"Find Next", @selector(findNext:), @"g", NSCommandKeyMask);
++    addMenuItem(editMenu, @"Find Previous", @selector(findPrevious:), @"G", NSCommandKeyMask);
+     [editMenu release];
+     [editItem release];
+ 
+-- 
+2.43.0
+
