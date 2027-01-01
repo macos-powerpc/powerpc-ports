@@ -1,0 +1,269 @@
+From bf7ac3b1a085800e9133c4f6b710f2271251bb37 Mon Sep 17 00:00:00 2001
+From: Sergey Fedorov <barracuda@macos-powerpc.org>
+Date: Fri, 1 Jan 2027 20:01:42 +0000
+Subject: [PATCH 09/10] vm_dump.c: make the C level backtrace work on Darwin
+ PowerPC
+
+The C level backtrace was always empty there.  PowerPC code is usually
+built without unwind tables, so libunwind stops at the first frame, and
+backtrace(3) returns nothing on the alternate signal stack.
+
+Follow the stack back chain instead, which the ABI requires every
+non-leaf function to maintain.  In a signal handler start from the
+interrupted context, so that the faulting function comes first.  LR is
+added when the faulting function has not saved it, as in leaf functions
+and system call stubs, or after a call through a bad pointer.
+
+This runs while handling a crash, when the stack may be broken.  It is
+read with vm_read_overwrite(), which returns an error for a bad address
+instead of faulting again, and the walk ends if the chain does not go
+up.
+
+The signal context is not used on ppc64, where its layout is different;
+the backtrace starts from the signal handler there.
+
+Also print the registers in the crash report; the section was empty.
+
+addr2line.c assumed a little-endian host when reading universal
+binaries, and stopped resolving symbols at the first system library.
+Besides, choose the slice by the header of the loaded image, since its
+CPU subtype may differ from that of the main executable.
+
+Assisted-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ addr2line.c |  15 +++---
+ vm_dump.c   | 140 ++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 144 insertions(+), 11 deletions(-)
+
+diff --git a/addr2line.c b/addr2line.c
+index 24453c18..911442e3 100644
+--- a/addr2line.c
++++ b/addr2line.c
+@@ -92,6 +92,7 @@ void *alloca();
+ #  include "missing/crt_externs.h"
+ extern struct LP(mach_header) *_NSGetMachExecuteHeader(void);
+ # endif
++# include <libkern/OSByteOrder.h>
+ # include <mach-o/fat.h>
+ # include <mach-o/loader.h>
+ # include <mach-o/nlist.h>
+@@ -2405,17 +2406,19 @@ fill_lines(int num_traces, void **traces, int check_debuglink,
+         /* non universal binary */
+         p = file;
+     }
+-    else if (header->magic == FAT_CIGAM) {
+-        struct LP(mach_header) *mhp = _NSGetMachExecuteHeader();
++    else if (OSSwapBigToHostInt32(header->magic) == FAT_MAGIC) {
++        /* Find the slice which is loaded, it may differ from the main one. */
++        struct LP(mach_header) *mhp = obj->base_addr ?
++            (struct LP(mach_header) *)obj->base_addr : _NSGetMachExecuteHeader();
+         struct fat_header *fat = (struct fat_header *)file;
+         char *q = file + sizeof(*fat);
+-        uint32_t nfat_arch = __builtin_bswap32(fat->nfat_arch);
++        uint32_t nfat_arch = OSSwapBigToHostInt32(fat->nfat_arch);
+         /* kprintf("%d: fat:%s %d\n",__LINE__, binary_filename,nfat_arch); */
+         for (uint32_t i = 0; i < nfat_arch; i++) {
+             struct fat_arch *arch = (struct fat_arch *)q;
+-            cpu_type_t cputype = __builtin_bswap32(arch->cputype);
+-            cpu_subtype_t cpusubtype = __builtin_bswap32(arch->cpusubtype);
+-            uint32_t offset = __builtin_bswap32(arch->offset);
++            cpu_type_t cputype = OSSwapBigToHostInt32(arch->cputype);
++            cpu_subtype_t cpusubtype = OSSwapBigToHostInt32(arch->cpusubtype);
++            uint32_t offset = OSSwapBigToHostInt32(arch->offset);
+             /* kprintf("%d: fat %d %x/%x %x/%x\n",__LINE__, i, mhp->cputype,mhp->cpusubtype, cputype,cpusubtype); */
+             if (mhp->cputype == cputype &&
+                     (cpu_subtype_t)(mhp->cpusubtype & ~CPU_SUBTYPE_MASK) == cpusubtype) {
+diff --git a/vm_dump.c b/vm_dump.c
+index 66e93e6f..101628d3 100644
+--- a/vm_dump.c
++++ b/vm_dump.c
+@@ -768,7 +768,87 @@ rb_vmdebug_thread_dump_state(FILE *errout, VALUE self)
+ 
+ #if defined(HAVE_BACKTRACE)
+ # define USE_BACKTRACE 1
+-# ifdef HAVE_LIBUNWIND
++# if defined(__APPLE__) && defined(__POWERPC__)
++/*
++ * Follow the stack back chain.  PowerPC code usually has no unwind tables,
++ * and backtrace(3) gives up on the alternate signal stack.  The stack may be
++ * broken when this is called, so read it through the kernel, which returns
++ * an error where a direct access would fault again.
++ */
++#  include <dlfcn.h>
++
++struct ppc_linkage_area {
++    uintptr_t back_chain;
++    uintptr_t cr;
++    uintptr_t lr; /* saved here by the callee */
++};
++
++static bool
++ppc_read_linkage_area(uintptr_t sp, struct ppc_linkage_area *area)
++{
++    vm_size_t size = sizeof(*area);
++
++    if (!sp || sp % sizeof(uintptr_t)) return false;
++    return vm_read_overwrite(mach_task_self(), sp, size, (vm_address_t)area, &size) == KERN_SUCCESS &&
++        size == sizeof(*area);
++}
++
++/* Moves sp to the caller's frame, and returns the address to return to there. */
++static uintptr_t
++ppc_unwind_frame(uintptr_t *sp)
++{
++    struct ppc_linkage_area area;
++    uintptr_t caller;
++
++    if (!ppc_read_linkage_area(*sp, &area)) return 0;
++    caller = area.back_chain;
++    if (caller <= *sp) return 0; /* the end, or broken */
++    if (!ppc_read_linkage_area(caller, &area)) return 0;
++    *sp = caller;
++    return area.lr;
++}
++
++#  ifndef __ppc64__
++static bool
++ppc_same_function_p(uintptr_t a, uintptr_t b)
++{
++    Dl_info ai, bi;
++
++    return dladdr((void *)a, &ai) && dladdr((void *)b, &bi) &&
++        ai.dli_saddr && ai.dli_saddr == bi.dli_saddr;
++}
++#  endif
++
++static int
++ppc_backtrace(void **trace, int size, const void *ctx)
++{
++    uintptr_t sp, ip;
++    int n = 0;
++
++    SET_MACHINE_STACK_END(&sp);
++#  ifndef __ppc64__
++    if (ctx && size >= 2) {
++        /* Start from the interrupted function, not from the signal handler. */
++        const mcontext_t mctx = ((const ucontext_t *)ctx)->uc_mcontext;
++        const uintptr_t pc = mctx->MCTX_SS_REG(srr0);
++        const uintptr_t lr = mctx->MCTX_SS_REG(lr);
++        uintptr_t caller_sp;
++
++        sp = caller_sp = mctx->MCTX_SS_REG(r1);
++        if (pc) trace[n++] = (void *)pc; /* 0 would be printed as an inlined frame */
++        /* A function which has not saved LR, or never does, returns to LR.
++         * Otherwise LR is a leftover of the last call in that function. */
++        if (lr && lr != ppc_unwind_frame(&caller_sp) && !ppc_same_function_p(pc, lr)) {
++            trace[n++] = (void *)lr;
++        }
++    }
++#  endif
++    while (n < size && (ip = ppc_unwind_frame(&sp)) != 0) {
++        trace[n++] = (void *)ip;
++    }
++    return n;
++}
++# elif defined(HAVE_LIBUNWIND)
+ #  undef backtrace
+ #  define backtrace unw_backtrace
+ # elif defined(__APPLE__) && defined(HAVE_LIBUNWIND_H) \
+@@ -1105,13 +1185,18 @@ dump_thread(void *arg)
+ }
+ #endif
+ 
+-void
+-rb_print_backtrace(FILE *errout)
++/* ctx is the context of the signal being handled, or NULL */
++static void
++print_backtrace(FILE *errout, const void *ctx)
+ {
+ #if USE_BACKTRACE
+ #define MAX_NATIVE_TRACE 1024
+     static void *trace[MAX_NATIVE_TRACE];
++# if defined(__APPLE__) && defined(__POWERPC__)
++    int n = ppc_backtrace(trace, MAX_NATIVE_TRACE, ctx);
++# else
+     int n = (int)backtrace(trace, MAX_NATIVE_TRACE);
++# endif
+ #if (defined(USE_ELF) || defined(HAVE_MACH_O_LOADER_H)) && defined(HAVE_DLADDR) && !defined(__sparc)
+     rb_dump_backtrace_with_lines(n, trace, errout);
+ #else
+@@ -1137,6 +1222,12 @@ rb_print_backtrace(FILE *errout)
+ #endif
+ }
+ 
++void
++rb_print_backtrace(FILE *errout)
++{
++    print_backtrace(errout, NULL);
++}
++
+ #ifdef HAVE_LIBPROCSTAT
+ struct procstat;
+ struct kinfo_proc;
+@@ -1151,7 +1242,7 @@ static void procstat_vm(struct procstat *, struct kinfo_proc *, FILE *);
+ #   define dump_machine_register(reg, regstr) (col_count = print_machine_register(errout, reg, regstr, col_count, 80))
+ # endif
+ #elif defined __APPLE__
+-# if defined(__aarch64__)
++# if defined(__aarch64__) || defined(__POWERPC__)
+ #   define dump_machine_register(reg, regstr) (col_count = print_machine_register(errout, mctx->MCTX_SS_REG(reg), regstr, col_count, 80))
+ # else
+ #   define dump_machine_register(reg) (col_count = print_machine_register(errout, mctx->MCTX_SS_REG(reg), #reg, col_count, 80))
+@@ -1373,6 +1464,45 @@ rb_dump_machine_register(FILE *errout, const ucontext_t *ctx)
+         dump_machine_register(lr, "lr");
+         dump_machine_register(fp, "fp");
+         dump_machine_register(sp, "sp");
++#   elif defined __ppc__
++        dump_machine_register(srr0, "pc");
++        dump_machine_register(srr1, "msr");
++        dump_machine_register(lr, "lr");
++        dump_machine_register(ctr, "ctr");
++        dump_machine_register(cr, "cr");
++        dump_machine_register(xer, "xer");
++        dump_machine_register(r0, "r0");
++        dump_machine_register(r1, "r1");
++        dump_machine_register(r2, "r2");
++        dump_machine_register(r3, "r3");
++        dump_machine_register(r4, "r4");
++        dump_machine_register(r5, "r5");
++        dump_machine_register(r6, "r6");
++        dump_machine_register(r7, "r7");
++        dump_machine_register(r8, "r8");
++        dump_machine_register(r9, "r9");
++        dump_machine_register(r10, "r10");
++        dump_machine_register(r11, "r11");
++        dump_machine_register(r12, "r12");
++        dump_machine_register(r13, "r13");
++        dump_machine_register(r14, "r14");
++        dump_machine_register(r15, "r15");
++        dump_machine_register(r16, "r16");
++        dump_machine_register(r17, "r17");
++        dump_machine_register(r18, "r18");
++        dump_machine_register(r19, "r19");
++        dump_machine_register(r20, "r20");
++        dump_machine_register(r21, "r21");
++        dump_machine_register(r22, "r22");
++        dump_machine_register(r23, "r23");
++        dump_machine_register(r24, "r24");
++        dump_machine_register(r25, "r25");
++        dump_machine_register(r26, "r26");
++        dump_machine_register(r27, "r27");
++        dump_machine_register(r28, "r28");
++        dump_machine_register(r29, "r29");
++        dump_machine_register(r30, "r30");
++        dump_machine_register(r31, "r31");
+ #   endif
+     }
+ # endif
+@@ -1477,7 +1607,7 @@ rb_vm_bugreport(const void *ctx, FILE *errout)
+ #if USE_BACKTRACE || defined(_WIN32)
+     kprintf("-- C level backtrace information "
+             "-------------------------------------------\n");
+-    rb_print_backtrace(errout);
++    print_backtrace(errout, ctx);
+ 
+ 
+     kprintf("\n");
+-- 
+2.43.0
+
