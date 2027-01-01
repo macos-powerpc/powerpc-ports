@@ -1,6 +1,29 @@
---- src/llama-moe-cache.cpp.orig
+diff --git src/llama-ext.h src/llama-ext.h
+index 172774b..ce9e977 100644
+--- src/llama-ext.h
++++ src/llama-ext.h
+@@ -160,7 +160,7 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
+ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
+ 
+ // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
+-LLAMA_API size_t llama_get_memory_available();
++LLAMA_API uint64_t llama_get_memory_available();
+ 
+ // bytes of the host experts that a MoE cache of the model would cache: those of the layers that keep all of their experts in CPU memory
+ // and are assigned to a GPU, once for layers that share their experts, with their scales
+diff --git src/llama-moe-cache.cpp src/llama-moe-cache.cpp
+index 70dc349..33f7f0d 100644
+--- src/llama-moe-cache.cpp
 +++ src/llama-moe-cache.cpp
-@@ -410,13 +410,13 @@
+@@ -32,6 +32,7 @@
+ #if defined(__linux__)
+ #include <unistd.h>
+ #elif defined(__APPLE__)
++#include <Availability.h>
+ #include <fcntl.h>
+ #include <mach/mach.h>
+ #include <unistd.h>
+@@ -504,13 +505,13 @@ static ggml_tensor * llama_moe_cache_copy_graph(ggml_context * ctx, ggml_tensor
  }
  
  // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
@@ -17,7 +40,7 @@
          std::string unit;
          while (f >> key >> kib) {
              std::getline(f, unit);
-@@ -447,20 +447,20 @@
+@@ -541,20 +542,20 @@ static size_t llama_moe_cache_mem_available() {
          const std::string dir = "/sys/fs/cgroup" + cg;
          const std::string max = read_file(dir + "/memory.max");
          if (!max.empty() && max.rfind("max", 0) != 0) {
@@ -44,30 +67,32 @@
              avail = avail == 0 ? cg_avail : std::min(avail, cg_avail);
          }
          const size_t pos = cg.find_last_of('/');
-@@ -469,17 +469,29 @@
+@@ -563,20 +564,31 @@ static size_t llama_moe_cache_mem_available() {
      return avail;
  #elif defined(__APPLE__)
      // free pages, plus the file pages and purgeable pages that can be reclaimed
-+    // free_count includes the speculative pages, which are file pages read ahead
-+    // before macOS 10.9 the file pages are not counted, the inactive pages are reclaimed first
-+#if defined(HOST_VM_INFO64_REV1_COUNT)
-     vm_statistics64_data_t vm;
-     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
-         return 0;
-     }
--    const size_t pages = (size_t) vm.free_count + vm.speculative_count + vm.external_page_count + vm.purgeable_count;
--    return pages*(size_t) sysconf(_SC_PAGESIZE);
-+    const size_t file = count >= HOST_VM_INFO64_REV1_COUNT ? vm.external_page_count : vm.inactive_count + vm.speculative_count;
-+#else
++#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED < 1090
++    // external_page_count was added in macOS 10.9 and host_statistics64 in 10.6, use the inactive pages before that
 +    vm_statistics_data_t vm;
 +    mach_msg_type_number_t count = HOST_VM_INFO_COUNT;
 +    if (host_statistics(mach_host_self(), HOST_VM_INFO, (host_info_t) &vm, &count) != KERN_SUCCESS) {
 +        return 0;
 +    }
-+    const size_t file = vm.inactive_count + vm.speculative_count;
++    const size_t file_pages = (size_t) vm.inactive_count + vm.speculative_count;
++#else
+     vm_statistics64_data_t vm;
+     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+         return 0;
+     }
++    const size_t file_pages = vm.external_page_count;
 +#endif
-+    const size_t pages = (size_t) vm.free_count - vm.speculative_count + file + vm.purgeable_count;
+     // on XNU, both vm.free_count and vm.external_page_count include vm.speculative_count;
+     // subtract it from vm.free_count so speculative pages are only counted once
+     const size_t free_pages = vm.free_count > vm.speculative_count ? (size_t) (vm.free_count - vm.speculative_count) : 0;
+-    const size_t pages = free_pages + vm.external_page_count + vm.purgeable_count;
+-    return pages*(size_t) sysconf(_SC_PAGESIZE);
++    const size_t pages = free_pages + file_pages + vm.purgeable_count;
 +    return (uint64_t) pages*(uint64_t) sysconf(_SC_PAGESIZE);
  #elif defined(_WIN32)
      MEMORYSTATUSEX st;
@@ -77,7 +102,7 @@
  #else
      return 0;
  #endif
-@@ -917,8 +929,8 @@
+@@ -1034,8 +1046,8 @@ struct moe_cache_pins {
          size_t ram_free;
          size_t ram_total;
          ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
@@ -88,7 +113,7 @@
  #ifdef _WIN32
          size_t n_dev = 0;
          for (const auto & d : model.devices) {
-@@ -930,7 +942,7 @@
+@@ -1047,7 +1059,7 @@ struct moe_cache_pins {
              budget /= n_dev;
          }
  #endif
@@ -97,7 +122,16 @@
          const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
  
          // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
-@@ -1471,7 +1483,7 @@
+@@ -1482,7 +1494,7 @@ struct llama_moe_cache::impl {
+         };
+         bool host_fallback = false;
+         // the RAM before the host tier: its pinned memory may count only as it fills (see the direct I/O check)
+-        const size_t mem_start = host_size > 0 && !no_alloc ? llama_moe_cache_mem_available() : 0;
++        const uint64_t mem_start = host_size > 0 && !no_alloc ? llama_moe_cache_mem_available() : 0;
+ 
+         // the budget is split among the devices with host experts like the layers, by the tensor split or by default by free memory
+         const float * tensor_split = model.tensor_split();
+@@ -1778,7 +1790,7 @@ struct llama_moe_cache::impl {
                      experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
                  }
              }
@@ -106,7 +140,7 @@
              size_t newly_pinned = 0;
              for (const auto & [reg, experts] : reg_experts) {
                  newly_pinned += pins.pin(model, reg, experts, mappings);
-@@ -1497,12 +1509,12 @@
+@@ -1804,13 +1816,13 @@ struct llama_moe_cache::impl {
              }
              if (mapped > 0) {
                  const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
@@ -116,10 +150,20 @@
 +                uint64_t mem_avail = mem_after;
                  if (mem_after > 0) {
                      // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use
+                     // the pageable chunks of the host cache use their memory once they are filled
 -                    const size_t dropped  = mem_before > mem_after ? mem_before - mem_after : 0;
--                    const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+-                    size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
 +                    const uint64_t dropped  = mem_before > mem_after ? mem_before - mem_after : 0;
-+                    const uint64_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
-                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
-                 }
-                 bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
++                    uint64_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
+                     for (const device & d : devices) {
+                         deferred += d.host_pageable;
+                     }
+@@ -3785,7 +3797,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+     return res;
+ }
+ 
+-size_t llama_get_memory_available() {
++uint64_t llama_get_memory_available() {
+     return llama_moe_cache_mem_available();
+ }
+ 
