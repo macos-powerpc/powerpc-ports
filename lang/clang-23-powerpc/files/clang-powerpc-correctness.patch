@@ -1,0 +1,814 @@
+diff --git a/clang/CMakeLists.txt b/clang/CMakeLists.txt
+--- a/clang/CMakeLists.txt
++++ b/clang/CMakeLists.txt
+@@ -301,6 +301,11 @@
+     "Default C++ stdlib to use (\"libstdc++\" or \"libc++\", empty for platform default" FORCE)
+ endif()
+ 
++set(CLANG_PPC_DARWIN_GCC_VERSION "" CACHE STRING
++  "Default major version of the PowerPC Darwin GCC headers")
++set(CLANG_PPC_DARWIN_GCC_PREFIX "" CACHE PATH
++  "Prefix containing the PowerPC Darwin GCC headers and runtime libraries")
++
+ set(CLANG_DEFAULT_RTLIB "" CACHE STRING
+   "Default runtime library to use (\"libgcc\" or \"compiler-rt\", empty for platform default)")
+ if (NOT(CLANG_DEFAULT_RTLIB STREQUAL "" OR
+diff --git a/clang/docs/PowerPCDarwin.rst b/clang/docs/PowerPCDarwin.rst
+--- /dev/null
++++ b/clang/docs/PowerPCDarwin.rst
+@@ -0,0 +1,21 @@
++
++
++PowerPC Darwin runtimes
++----------------------
++
++The PowerPC Darwin driver defaults to GNU libstdc++ and libgcc. Set
++``CLANG_PPC_DARWIN_GCC_PREFIX`` at compiler configuration time to the prefix
++containing the target GCC installation. Optionally pin its header major
++version with ``CLANG_PPC_DARWIN_GCC_VERSION``. An explicit toolchain prefix
++selects the newest complete header installation within that prefix. Pass ``--gcc-toolchain=<prefix>``.
++The driver finds versioned ``include/gccN/c++`` headers and their target
++configuration and that installation's ``include-fixed`` SDK headers, the matching ``lib/gccN/gcc/<triple>/<version>/libgcc.a``, and
++the shared runtime libraries in ``lib/libgcc``. Required missing components
++are errors. A PPC64 installation also needs its PPC64 headers, archive and
++shared-library slices; a PPC32 installation does not establish PPC64 support.
++
++Use ``-stdlib=libc++ -rtlib=compiler-rt`` for a separately provisioned LLVM
++runtime stack. The matching compiler-rt builtins archive must be installed in
++the Clang resource directory. Use a single emulated TLS provider per process
++and a consistent C++ runtime across shared C++ interfaces. Selecting a runtime
++does not change the Apple platform ABI used for record layout and calls.
+diff --git a/clang/include/clang/Config/config.h.cmake b/clang/include/clang/Config/config.h.cmake
+--- a/clang/include/clang/Config/config.h.cmake
++++ b/clang/include/clang/Config/config.h.cmake
+@@ -19,6 +19,8 @@
+ 
+ /* Default runtime library to use. */
+ #define CLANG_DEFAULT_RTLIB "${CLANG_DEFAULT_RTLIB}"
++#define CLANG_PPC_DARWIN_GCC_VERSION "${CLANG_PPC_DARWIN_GCC_VERSION}"
++#define CLANG_PPC_DARWIN_GCC_PREFIX "${CLANG_PPC_DARWIN_GCC_PREFIX}"
+ 
+ /* Default unwind library to use. */
+ #define CLANG_DEFAULT_UNWINDLIB "${CLANG_DEFAULT_UNWINDLIB}"
+diff --git a/clang/lib/AST/RecordLayoutBuilder.cpp b/clang/lib/AST/RecordLayoutBuilder.cpp
+--- a/clang/lib/AST/RecordLayoutBuilder.cpp
++++ b/clang/lib/AST/RecordLayoutBuilder.cpp
+@@ -771,6 +771,7 @@
+   /// FinishLayout - Finalize record layout. Adjust record size based on the
+   /// alignment.
+   void FinishLayout(const NamedDecl *D);
++  void UpdateDarwinPPCAlignment(const RecordDecl *D);
+ 
+   void UpdateAlignment(CharUnits NewAlignment, CharUnits UnpackedNewAlignment,
+                        CharUnits PreferredAlignment);
+@@ -1227,6 +1228,12 @@
+       getBaseOrPreferredBaseAlignFromUnpacked(UnpackedBaseAlign);
+   CharUnits PreferredBaseAlign =
+       getBaseOrPreferredBaseAlignFromUnpacked(UnpackedPreferredBaseAlign);
++  if (Context.getTargetInfo().getTriple().isPPC32() &&
++      Context.getTargetInfo().getTriple().isOSDarwin()) {
++    // Darwin's preferred record alignment is not a base placement constraint.
++    UnpackedPreferredBaseAlign = UnpackedBaseAlign;
++    PreferredBaseAlign = BaseAlign;
++  }
+ 
+   const bool DefaultsToAIXPowerAlignment =
+       Context.getTargetInfo().defaultsToAIXPowerAlignment();
+@@ -1367,6 +1374,7 @@
+ void ItaniumRecordLayoutBuilder::Layout(const RecordDecl *D) {
+   InitializeLayout(D);
+   LayoutFields(D);
++  UpdateDarwinPPCAlignment(D);
+ 
+   // Finally, round the size of the total struct up to the alignment of the
+   // struct itself.
+@@ -1380,6 +1388,7 @@
+   LayoutNonVirtualBases(RD);
+ 
+   LayoutFields(RD);
++  UpdateDarwinPPCAlignment(RD);
+ 
+   NonVirtualSize = Context.toCharUnitsFromBits(
+       llvm::alignTo(getSizeInBits(), Context.getTargetInfo().getCharAlign()));
+@@ -2132,6 +2141,40 @@
+     Diag(D->getLocation(), diag::warn_unpacked_field) << D;
+ }
+ 
++void ItaniumRecordLayoutBuilder::UpdateDarwinPPCAlignment(const RecordDecl *D) {
++  const llvm::Triple &T = Context.getTargetInfo().getTriple();
++  if (!T.isPPC32() || !T.isOSDarwin() || UseExternalLayout || IsMsStruct ||
++      IsMac68kAlign || Packed || !MaxFieldAlignment.isZero())
++    return;
++
++  CharUnits Natural = Alignment;
++  if (const auto *CXX = dyn_cast<CXXRecordDecl>(D)) {
++    if (CXX->isDynamicClass())
++      return;
++    for (const CXXBaseSpecifier &Base : CXX->bases()) {
++      const CXXRecordDecl *B = Base.getType()->getAsCXXRecordDecl();
++      if (Base.isVirtual() || B->isEmpty())
++        continue;
++      // Apple does not propagate preferred alignment from non-POD bases.
++      if (B->isPOD())
++        PreferredAlignment =
++            std::max(PreferredAlignment,
++                     Context.getASTRecordLayout(B).getPreferredAlignment());
++      return;
++    }
++  }
++  for (const FieldDecl *F : D->fields()) {
++    if (!F->isBitField())
++      Natural =
++          std::max(Natural, Context.toCharUnitsFromBits(
++                                Context.getPreferredTypeAlign(F->getType())));
++    if (!D->isUnion())
++      break;
++  }
++  // Preferred alignment controls size rounding, not member placement.
++  PreferredAlignment = std::max(PreferredAlignment, Natural);
++}
++
+ void ItaniumRecordLayoutBuilder::FinishLayout(const NamedDecl *D) {
+   // In C++, records cannot be of size 0.
+   if (Context.getLangOpts().CPlusPlus && getSizeInBits() == 0) {
+@@ -2158,7 +2201,9 @@
+ 
+   uint64_t RoundedSize = llvm::alignTo(
+       getSizeInBits(),
+-      Context.toBits(!Context.getTargetInfo().defaultsToAIXPowerAlignment()
++      Context.toBits(!(Context.getTargetInfo().defaultsToAIXPowerAlignment() ||
++                       (Context.getTargetInfo().getTriple().isPPC32() &&
++                        Context.getTargetInfo().getTriple().isOSDarwin()))
+                          ? Alignment
+                          : PreferredAlignment));
+ 
+diff --git a/clang/lib/CodeGen/CGBuiltin.cpp b/clang/lib/CodeGen/CGBuiltin.cpp
+--- a/clang/lib/CodeGen/CGBuiltin.cpp
++++ b/clang/lib/CodeGen/CGBuiltin.cpp
+@@ -245,6 +245,95 @@
+       Name = AIXLongDouble64Builtins.lookup(BuiltinID);
+     else
+       Name = Context.BuiltinInfo.getName(BuiltinID).substr(10);
++    if (getTriple().isPPC() && getTriple().isOSDarwin() &&
++        &getTarget().getLongDoubleFormat() ==
++            &llvm::APFloat::PPCDoubleDouble()) {
++      switch (BuiltinID) {
++      case Builtin::BI__builtin_acosl:
++      case Builtin::BI__builtin_acoshl:
++      case Builtin::BI__builtin_asinl:
++      case Builtin::BI__builtin_asinhl:
++      case Builtin::BI__builtin_atanl:
++      case Builtin::BI__builtin_atan2l:
++      case Builtin::BI__builtin_atanhl:
++      case Builtin::BI__builtin_cabsl:
++      case Builtin::BI__builtin_cacoshl:
++      case Builtin::BI__builtin_cacosl:
++      case Builtin::BI__builtin_cargl:
++      case Builtin::BI__builtin_casinhl:
++      case Builtin::BI__builtin_casinl:
++      case Builtin::BI__builtin_catanhl:
++      case Builtin::BI__builtin_catanl:
++      case Builtin::BI__builtin_cbrtl:
++      case Builtin::BI__builtin_ccoshl:
++      case Builtin::BI__builtin_ccosl:
++      case Builtin::BI__builtin_ceill:
++      case Builtin::BI__builtin_cexpl:
++      case Builtin::BI__builtin_cimagl:
++      case Builtin::BI__builtin_clogl:
++      case Builtin::BI__builtin_conjl:
++      case Builtin::BI__builtin_copysignl:
++      case Builtin::BI__builtin_coshl:
++      case Builtin::BI__builtin_cosl:
++      case Builtin::BI__builtin_cpowl:
++      case Builtin::BI__builtin_cprojl:
++      case Builtin::BI__builtin_creall:
++      case Builtin::BI__builtin_csinhl:
++      case Builtin::BI__builtin_csinl:
++      case Builtin::BI__builtin_csqrtl:
++      case Builtin::BI__builtin_ctanhl:
++      case Builtin::BI__builtin_ctanl:
++      case Builtin::BI__builtin_erfcl:
++      case Builtin::BI__builtin_erfl:
++      case Builtin::BI__builtin_exp2l:
++      case Builtin::BI__builtin_expl:
++      case Builtin::BI__builtin_expm1l:
++      case Builtin::BI__builtin_fabsl:
++      case Builtin::BI__builtin_fdiml:
++      case Builtin::BI__builtin_floorl:
++      case Builtin::BI__builtin_fmal:
++      case Builtin::BI__builtin_fmaxl:
++      case Builtin::BI__builtin_fminl:
++      case Builtin::BI__builtin_fmodl:
++      case Builtin::BI__builtin_frexpl:
++      case Builtin::BI__builtin_hypotl:
++      case Builtin::BI__builtin_ilogbl:
++      case Builtin::BI__builtin_ldexpl:
++      case Builtin::BI__builtin_lgammal:
++      case Builtin::BI__builtin_llrintl:
++      case Builtin::BI__builtin_llroundl:
++      case Builtin::BI__builtin_log10l:
++      case Builtin::BI__builtin_log1pl:
++      case Builtin::BI__builtin_log2l:
++      case Builtin::BI__builtin_logbl:
++      case Builtin::BI__builtin_logl:
++      case Builtin::BI__builtin_lrintl:
++      case Builtin::BI__builtin_lroundl:
++      case Builtin::BI__builtin_modfl:
++      case Builtin::BI__builtin_nanl:
++      case Builtin::BI__builtin_nearbyintl:
++      case Builtin::BI__builtin_nextafterl:
++      case Builtin::BI__builtin_nexttowardl:
++      case Builtin::BI__builtin_powl:
++      case Builtin::BI__builtin_remainderl:
++      case Builtin::BI__builtin_remquol:
++      case Builtin::BI__builtin_rintl:
++      case Builtin::BI__builtin_roundl:
++      case Builtin::BI__builtin_scalblnl:
++      case Builtin::BI__builtin_scalbnl:
++      case Builtin::BI__builtin_sinhl:
++      case Builtin::BI__builtin_sinl:
++      case Builtin::BI__builtin_sqrtl:
++      case Builtin::BI__builtin_tanhl:
++      case Builtin::BI__builtin_tanl:
++      case Builtin::BI__builtin_tgammal:
++      case Builtin::BI__builtin_truncl:
++        Name += "$LDBL128";
++        break;
++      default:
++        break;
++      }
++    }
+   }
+ 
+   llvm::FunctionType *Ty =
+diff --git a/clang/lib/CodeGen/CGObjCMac.cpp b/clang/lib/CodeGen/CGObjCMac.cpp
+--- a/clang/lib/CodeGen/CGObjCMac.cpp
++++ b/clang/lib/CodeGen/CGObjCMac.cpp
+@@ -6863,9 +6863,10 @@
+   ModuleTy = llvm::StructType::create("struct._objc_module", LongTy, LongTy,
+                                       Int8PtrTy, SymtabPtrTy);
+ 
+-  // FIXME: This is the size of the setjmp buffer and should be target
+-  // specific. 18 is what's used on 32-bit X86.
+   uint64_t SetJmpBufferSize = 18;
++  if (CGM.getTriple().isPPC())
++    // Apple's fragile runtime stores jmp_buf followed by four pointers.
++    SetJmpBufferSize = CGM.getTriple().isPPC64() ? 218 : 192;
+ 
+   // Exceptions
+   llvm::Type *StackPtrTy = llvm::ArrayType::get(CGM.Int8PtrTy, 4);
+diff --git a/clang/lib/CodeGen/Targets/PPC.cpp b/clang/lib/CodeGen/Targets/PPC.cpp
+--- a/clang/lib/CodeGen/Targets/PPC.cpp
++++ b/clang/lib/CodeGen/Targets/PPC.cpp
+@@ -383,8 +383,69 @@
+                    AggValueSlot Slot) const override;
+ };
+ 
++class PPC32DarwinABIInfo : public DefaultABIInfo {
++public:
++  explicit PPC32DarwinABIInfo(CodeGenTypes &CGT) : DefaultABIInfo(CGT) {}
++
++  ABIArgInfo classifyReturnType(QualType Ty) const {
++    if (Ty->isAnyComplexType())
++      return ABIArgInfo::getDirect(
++          llvm::IntegerType::get(getVMContext(), getContext().getTypeSize(Ty)));
++    return DefaultABIInfo::classifyReturnType(Ty);
++  }
++
++  ABIArgInfo classifyArgumentType(QualType Ty) const {
++    Ty = useFirstFieldIfTransparentUnion(Ty);
++    uint64_t Bits = getContext().getTypeSize(Ty);
++    if (Ty->isAnyComplexType())
++      return ABIArgInfo::getDirect(
++          llvm::IntegerType::get(getVMContext(), Bits));
++    if (!isAggregateTypeForABI(Ty))
++      return DefaultABIInfo::classifyArgumentType(Ty);
++    if (CGCXXABI::RecordArgABI RAA = getRecordArgABI(Ty, getCXXABI()))
++      return getNaturalAlignIndirect(Ty, getDataLayout().getAllocaAddrSpace(),
++                                     RAA == CGCXXABI::RAA_DirectInMemory);
++    if (!Bits)
++      return ABIArgInfo::getIgnore();
++    if (!Ty->isUnionType())
++      if (const Type *Single = isSingleElementStruct(Ty, getContext()))
++        if (Single->isSpecificBuiltinType(BuiltinType::Float) ||
++            Single->isSpecificBuiltinType(BuiltinType::Double))
++          return ABIArgInfo::getDirect(CGT.ConvertType(QualType(Single, 0)));
++    if (Bits <= 16)
++      return ABIArgInfo::getDirect(
++          llvm::IntegerType::get(getVMContext(), Bits));
++    // Darwin aggregates occupy consecutive parameter words, including vectors.
++    return ABIArgInfo::getIndirect(
++        CharUnits::fromQuantity(4), getDataLayout().getAllocaAddrSpace(),
++        /*ByVal=*/true, /*Realign=*/getContext().getTypeAlign(Ty) > 32);
++  }
++
++  void computeInfo(CGFunctionInfo &FI) const override {
++    if (!getCXXABI().classifyReturnType(FI))
++      FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
++    for (auto &I : FI.arguments())
++      I.info = classifyArgumentType(I.type);
++  }
++
++  RValue EmitVAArg(CodeGenFunction &CGF, Address VAList, QualType Ty,
++                   AggValueSlot Slot) const override {
++    auto TI = getContext().getTypeInfoInChars(Ty);
++    TI.Align = CharUnits::fromQuantity(Ty->isVectorType() ? 16 : 4);
++    ABIArgInfo AI = classifyArgumentType(Ty);
++    bool Indirect = AI.isIndirect() && !AI.getIndirectByVal();
++    return emitVoidPtrVAArg(CGF, VAList, Ty, Indirect, TI,
++                            CharUnits::fromQuantity(4),
++                            /*AllowHigherAlign=*/true, Slot,
++                            /*ForceRightAdjust=*/TI.Width.getQuantity() <= 2);
++  }
++};
++
+ class PPC32TargetCodeGenInfo : public TargetCodeGenInfo {
+ public:
++  explicit PPC32TargetCodeGenInfo(CodeGenTypes &CGT)
++      : TargetCodeGenInfo(std::make_unique<PPC32DarwinABIInfo>(CGT)) {}
++
+   PPC32TargetCodeGenInfo(CodeGenTypes &CGT, bool SoftFloatABI,
+                          bool RetSmallStructInRegABI)
+       : TargetCodeGenInfo(std::make_unique<PPC32_SVR4_ABIInfo>(
+@@ -791,6 +852,11 @@
+     uint64_t Bits = getContext().getTypeSize(Ty);
+     if (!Bits)
+       return ABIArgInfo::getIgnore();
++    // Single-double records return in r3; two floats still return in FPRs.
++    if (IsReturn && Bits == 64)
++      if (const Type *Single = isSingleElementStruct(Ty, getContext()))
++        if (Single->isRealFloatingType() && getContext().getTypeSize(Single) == 64)
++          return ABIArgInfo::getDirect(llvm::Type::getInt64Ty(getVMContext()));
+     if (!IsReturn && Bits != 64 && Bits <= 128 && llvm::isPowerOf2_64(Bits)) {
+       if (const Type *Single = isSingleElementStruct(Ty, getContext()))
+         if (Single->isRealFloatingType())
+@@ -1207,6 +1273,8 @@
+ 
+ std::unique_ptr<TargetCodeGenInfo>
+ CodeGen::createPPC32TargetCodeGenInfo(CodeGenModule &CGM, bool SoftFloatABI) {
++  if (CGM.getTriple().isOSDarwin())
++    return std::make_unique<PPC32TargetCodeGenInfo>(CGM.getTypes());
+   bool RetSmallStructInRegABI = PPC32TargetCodeGenInfo::isStructReturnInRegABI(
+       CGM.getTriple(), CGM.getCodeGenOpts());
+   return std::make_unique<PPC32TargetCodeGenInfo>(CGM.getTypes(), SoftFloatABI,
+diff --git a/clang/lib/Driver/ToolChains/Darwin.cpp b/clang/lib/Driver/ToolChains/Darwin.cpp
+--- a/clang/lib/Driver/ToolChains/Darwin.cpp
++++ b/clang/lib/Driver/ToolChains/Darwin.cpp
+@@ -1027,8 +1027,7 @@
+ bool MachO::HasNativeLLVMSupport() const { return true; }
+ 
+ ToolChain::CXXStdlibType Darwin::GetDefaultCXXStdlibType() const {
+-  // Always use libc++ by default
+-  return ToolChain::CST_Libcxx;
++  return getTriple().isPPC() ? ToolChain::CST_Libstdcxx : ToolChain::CST_Libcxx;
+ }
+ 
+ /// Darwin provides an ARC runtime starting in MacOS X 10.7 and iOS 5.0.
+@@ -1488,6 +1487,10 @@
+   // For now, allow missing resource libraries to support developers who may
+   // not have compiler-rt checked out or integrated into their build (unless
+   // we explicitly force linking with this library).
++  if (getTriple().isPPC() && getTriple().isOSDarwin() &&
++      Component == "builtins" && !getVFS().exists(P))
++    getDriver().Diag(diag::err_drv_no_such_file) << P;
++
+   if ((Opts & RLO_AlwaysLink) || getVFS().exists(P)) {
+     const char *LibArg = Args.MakeArgString(P);
+     CmdArgs.push_back(LibArg);
+@@ -1675,11 +1678,114 @@
+   AddLinkRuntimeLib(Args, CmdArgs, Sanitizer, RLO, Shared);
+ }
+ 
++namespace {
++struct PPCDarwinGCCInstallation {
++  std::string Prefix;
++  std::string Includes;
++  std::string TargetIncludes;
++  std::string FixedIncludes;
++  std::string Archive;
++};
++
++PPCDarwinGCCInstallation findPPCDarwinGCC(const ToolChain &TC,
++                                          const ArgList &Args) {
++  PPCDarwinGCCInstallation Result;
++  Result.Prefix = Args.getLastArgValue(options::OPT_gcc_toolchain,
++                                       CLANG_PPC_DARWIN_GCC_PREFIX)
++                      .str();
++  if (Result.Prefix.empty())
++    return Result;
++
++  auto &VFS = TC.getVFS();
++  SmallString<128> IncludeRoot(Result.Prefix);
++  llvm::sys::path::append(IncludeRoot, "include");
++  StringRef RequiredMajor = Args.hasArg(options::OPT_gcc_toolchain)
++                                ? ""
++                                : CLANG_PPC_DARWIN_GCC_VERSION;
++  unsigned BestMajor = 0;
++  std::string GCCDirectory;
++  std::string GCCTriple;
++  std::error_code EC;
++  for (auto I = VFS.dir_begin(IncludeRoot, EC),
++            E = llvm::vfs::directory_iterator();
++       !EC && I != E; I.increment(EC)) {
++    StringRef Name = llvm::sys::path::filename(I->path());
++    unsigned Major;
++    if (!Name.consume_front("gcc") || Name.getAsInteger(10, Major) ||
++        Major <= BestMajor || (!RequiredMajor.empty() && Name != RequiredMajor))
++      continue;
++    SmallString<128> CXX(I->path());
++    llvm::sys::path::append(CXX, "c++");
++    std::error_code TargetEC;
++    for (auto J = VFS.dir_begin(CXX, TargetEC),
++              E = llvm::vfs::directory_iterator();
++         !TargetEC && J != E; J.increment(TargetEC)) {
++      StringRef Name = llvm::sys::path::filename(J->path());
++      llvm::Triple T(Name);
++      if (!T.isPPC() || !T.isOSDarwin())
++        continue;
++      SmallString<128> Target(J->path());
++      if (TC.getTriple().isPPC64() && !T.isPPC64())
++        llvm::sys::path::append(Target, "ppc64");
++      SmallString<128> Config(Target);
++      llvm::sys::path::append(Config, "bits", "c++config.h");
++      if (!VFS.exists(Config))
++        continue;
++      BestMajor = Major;
++      GCCDirectory = llvm::sys::path::filename(I->path()).str();
++      GCCTriple = Name.str();
++      Result.Includes = std::string(CXX);
++      Result.TargetIncludes = std::string(Target);
++      break;
++    }
++  }
++  if (!BestMajor)
++    return Result;
++
++  SmallString<128> LibRoot(Result.Prefix);
++  llvm::sys::path::append(LibRoot, "lib", GCCDirectory, "gcc", GCCTriple);
++  VersionTuple BestVersion;
++  EC.clear();
++  for (auto I = VFS.dir_begin(LibRoot, EC), E = llvm::vfs::directory_iterator();
++       !EC && I != E; I.increment(EC)) {
++    VersionTuple Version;
++    if (Version.tryParse(llvm::sys::path::filename(I->path())) ||
++        Version <= BestVersion)
++      continue;
++    SmallString<128> Archive(I->path());
++    if (TC.getTriple().isPPC64())
++      llvm::sys::path::append(Archive, "ppc64");
++    llvm::sys::path::append(Archive, "libgcc.a");
++    if (VFS.exists(Archive)) {
++      Result.Archive = std::string(Archive);
++      SmallString<128> Fixed(I->path());
++      llvm::sys::path::append(Fixed, "include-fixed");
++      Result.FixedIncludes = VFS.exists(Fixed) ? std::string(Fixed) : "";
++      BestVersion = Version;
++    }
++  }
++  return Result;
++}
++
++void addRequiredPPCRuntime(const ToolChain &TC, const ArgList &Args,
++                           ArgStringList &CmdArgs, StringRef Path) {
++  if (Path.empty() || !TC.getVFS().exists(Path)) {
++    TC.getDriver().Diag(diag::err_drv_no_such_file)
++        << (Path.empty() ? "PowerPC Darwin GCC runtime (configure its prefix "
++                           "or use --gcc-toolchain)"
++                         : Path);
++    return;
++  }
++  CmdArgs.push_back(Args.MakeArgString(Path));
++}
++} // namespace
++
+ ToolChain::RuntimeLibType DarwinClang::GetRuntimeLibType(
+     const ArgList &Args) const {
+   if (Arg* A = Args.getLastArg(options::OPT_rtlib_EQ)) {
+     StringRef Value = A->getValue();
+-    if (Value != "compiler-rt" && Value != "platform")
++    if (Value != "compiler-rt" && Value != "platform" &&
++        !(getTriple().isPPC() && Value == "libgcc"))
+       getDriver().Diag(clang::diag::err_drv_unsupported_rtlib_for_platform)
+           << Value << "darwin";
+   }
+@@ -1805,6 +1911,22 @@
+   // target specific static runtime library.
+   if (!isTargetDriverKit())
+     CmdArgs.push_back("-lSystem");
++
++  if (getTriple().isPPC() && GetRuntimeLibType(Args) == RLT_Libgcc) {
++    auto GCC = findPPCDarwinGCC(*this, Args);
++    if (GCC.Prefix.empty()) {
++      addRequiredPPCRuntime(*this, Args, CmdArgs, "");
++      return;
++    }
++    for (StringRef Name :
++         {"libgcc_s.1.1.dylib", "libgcc_ehs.1.1.dylib", "libatomic.dylib"}) {
++      SmallString<128> Path(GCC.Prefix);
++      llvm::sys::path::append(Path, "lib", "libgcc", Name);
++      addRequiredPPCRuntime(*this, Args, CmdArgs, Path);
++    }
++    addRequiredPPCRuntime(*this, Args, CmdArgs, GCC.Archive);
++    return;
++  }
+ 
+   // Select the dynamic runtime library and the target specific static library.
+   // Some old Darwin versions put builtins, libunwind, and some other stuff in
+@@ -2903,6 +3025,14 @@
+   if (NoStdInc || NoStdlibInc)
+     return;
+ 
++  if (getTriple().isPPC() && getTriple().isOSDarwin() &&
++      GetCXXStdlibType(DriverArgs) == CST_Libstdcxx) {
++    auto GCC = findPPCDarwinGCC(*this, DriverArgs);
++    // Keep Clang's stdint wrapper before GCC's fixed SDK headers.
++    if (!GCC.FixedIncludes.empty())
++      addSystemInclude(DriverArgs, CC1Args, GCC.FixedIncludes);
++  }
++
+   // Check for configure-time C include directories.
+   llvm::StringRef CIncludeDirs(C_INCLUDE_DIRS);
+   if (!CIncludeDirs.empty()) {
+@@ -3041,6 +3171,22 @@
+ void DarwinClang::AddGnuCPlusPlusIncludePaths(
+     const llvm::opt::ArgList &DriverArgs,
+     llvm::opt::ArgStringList &CC1Args) const {
++  if (getTriple().isPPC()) {
++    auto GCC = findPPCDarwinGCC(*this, DriverArgs);
++    if (GCC.Includes.empty()) {
++      getDriver().Diag(diag::err_drv_no_such_file)
++          << "PowerPC Darwin GCC C++ headers (configure its prefix or use "
++             "--gcc-toolchain)";
++      return;
++    }
++    addSystemInclude(DriverArgs, CC1Args, GCC.Includes);
++    addSystemInclude(DriverArgs, CC1Args, GCC.TargetIncludes);
++    SmallString<128> Backward(GCC.Includes);
++    llvm::sys::path::append(Backward, "backward");
++    addSystemInclude(DriverArgs, CC1Args, Backward);
++    return;
++  }
++
+   llvm::SmallString<128> UsrIncludeCxx = GetEffectiveSysroot(DriverArgs);
+   llvm::sys::path::append(UsrIncludeCxx, "usr", "include", "c++");
+ 
+@@ -3089,6 +3235,22 @@
+   if (!IsBaseFound) {
+     getDriver().Diag(diag::warn_drv_libstdcxx_not_found);
+   }
++}
++
++void DarwinClang::AddCXXStdlibLibArgs(const ArgList &Args,
++                                      ArgStringList &CmdArgs) const {
++  if (!getTriple().isPPC() || GetCXXStdlibType(Args) != CST_Libstdcxx) {
++    AppleMachO::AddCXXStdlibLibArgs(Args, CmdArgs);
++    return;
++  }
++  auto GCC = findPPCDarwinGCC(*this, Args);
++  if (GCC.Prefix.empty()) {
++    addRequiredPPCRuntime(*this, Args, CmdArgs, "");
++    return;
++  }
++  SmallString<128> Library(GCC.Prefix);
++  llvm::sys::path::append(Library, "lib", "libgcc", "libstdc++.6.dylib");
++  addRequiredPPCRuntime(*this, Args, CmdArgs, Library);
+ }
+ 
+ void AppleMachO::AddCXXStdlibLibArgs(const ArgList &Args,
+diff --git a/clang/lib/Driver/ToolChains/Darwin.h b/clang/lib/Driver/ToolChains/Darwin.h
+--- a/clang/lib/Driver/ToolChains/Darwin.h
++++ b/clang/lib/Driver/ToolChains/Darwin.h
+@@ -663,6 +663,14 @@
+ /// DarwinClang - The Darwin toolchain used by Clang.
+ class LLVM_LIBRARY_VISIBILITY DarwinClang : public Darwin {
+ public:
++  RuntimeLibType GetDefaultRuntimeLibType() const override {
++    return getTriple().isPPC() ? ToolChain::RLT_Libgcc
++                               : Darwin::GetDefaultRuntimeLibType();
++  }
++
++  void AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
++                           llvm::opt::ArgStringList &CmdArgs) const override;
++
+   DarwinClang(const Driver &D, const llvm::Triple &Triple,
+               const llvm::opt::ArgList &Args);
+ 
+diff --git a/clang/test/CodeGen/ppc-darwin-long-double-builtins.c b/clang/test/CodeGen/ppc-darwin-long-double-builtins.c
+--- /dev/null
++++ b/clang/test/CodeGen/ppc-darwin-long-double-builtins.c
+@@ -0,0 +1,12 @@
++// RUN: %clang_cc1 -triple powerpc-apple-darwin9 -emit-llvm -o - %s | FileCheck %s
++// RUN: %clang_cc1 -triple powerpc64-apple-darwin9 -emit-llvm -o - %s | FileCheck %s
++// RUN: %clang_cc1 -triple powerpc-apple-darwin9 -mlong-double-64 -emit-llvm -o - %s | FileCheck %s --check-prefix=LD64
++long double a(long double x) { return __builtin_acoshl(x); }
++// CHECK: call{{.*}} @"acoshl$LDBL128"
++// LD64: call{{.*}} @acoshl
++long double b(long double x, int *i) { return __builtin_frexpl(x, i); }
++// CHECK: call{{.*}} @"frexpl$LDBL128"
++// LD64: call{{.*}} @llvm.frexp.f64.i32
++extern long double custom(long double) __asm__("custom_acosh");
++long double c(long double x) { return custom(x); }
++// CHECK: call{{.*}} @"\01custom_acosh"
+diff --git a/clang/test/CodeGen/ppc-darwin32-abi.c b/clang/test/CodeGen/ppc-darwin32-abi.c
+--- /dev/null
++++ b/clang/test/CodeGen/ppc-darwin32-abi.c
+@@ -0,0 +1,38 @@
++// RUN: %clang_cc1 -triple powerpc-apple-darwin8 -emit-llvm -o - %s | FileCheck %s
++// RUN: %clang_cc1 -triple powerpc-apple-darwin9 -emit-llvm -o - %s | FileCheck %s
++// RUN: %clang_cc1 -triple powerpc-apple-darwin10 -emit-llvm -o - %s | FileCheck %s
++struct D { double d; }; struct F { float f; };
++struct LD { long double d; };
++typedef float V __attribute__((vector_size(16)));
++struct VS { V v; }; struct VI { V v; int i; };
++struct One { unsigned char c; }; struct Two { unsigned short c; };
++double wd(struct D d) { return d.d; }
++// CHECK-LABEL: define{{.*}} double @wd(double
++float wf(struct F f) { return f.f; }
++// CHECK-LABEL: define{{.*}} float @wf(float
++void wld(struct LD d) {}
++// CHECK-LABEL: define{{.*}} void @wld(ptr{{.*}}byval(%struct.LD) align 4
++void wv(struct VS v) {}
++// CHECK-LABEL: define{{.*}} void @wv(ptr{{.*}}byval(%struct.VS) align 4
++int vi(int first, struct VI v) { return v.i; }
++// CHECK-LABEL: define{{.*}} i32 @vi(i32{{.*}}, ptr{{.*}}byval(%struct.VI) align 4
++_Complex double cd(_Complex double d) { return d; }
++// CHECK-LABEL: define{{.*}} i128 @cd(i128
++_Complex float cf(_Complex float f) { return f; }
++// CHECK-LABEL: define{{.*}} i64 @cf(i64
++struct One ret_one(struct One x) { return x; }
++// CHECK-LABEL: define{{.*}} void @ret_one(ptr{{.*}}sret(%struct.One){{.*}}, i8
++struct One va_one(int first, ...) {
++  __builtin_va_list ap; __builtin_va_start(ap, first);
++  struct One x = __builtin_va_arg(ap, struct One);
++  __builtin_va_end(ap); return x;
++}
++// CHECK-LABEL: define{{.*}} void @va_one(
++// CHECK: getelementptr inbounds i8, ptr {{.*}}, i32 3
++struct Two va_two(int first, ...) {
++  __builtin_va_list ap; __builtin_va_start(ap, first);
++  struct Two x = __builtin_va_arg(ap, struct Two);
++  __builtin_va_end(ap); return x;
++}
++// CHECK-LABEL: define{{.*}} void @va_two(
++// CHECK: getelementptr inbounds i8, ptr {{.*}}, i32 2
+diff --git a/clang/test/CodeGen/ppc64-darwin-record-return.c b/clang/test/CodeGen/ppc64-darwin-record-return.c
+--- /dev/null
++++ b/clang/test/CodeGen/ppc64-darwin-record-return.c
+@@ -0,0 +1,9 @@
++// RUN: %clang_cc1 -triple powerpc64-apple-darwin9 -emit-llvm -o - %s | FileCheck %s
++
++struct Double { double value; };
++struct Floats { float first, second; };
++
++// CHECK-DAG: define{{.*}} i64 @double_record(double
++struct Double double_record(struct Double value) { return value; }
++// CHECK-DAG: define{{.*}} { float, float } @float_pair({{.*}}float{{.*}}float
++struct Floats float_pair(struct Floats value) { return value; }
+diff --git a/clang/test/CodeGenObjC/ppc-fragile-exception-context.m b/clang/test/CodeGenObjC/ppc-fragile-exception-context.m
+--- /dev/null
++++ b/clang/test/CodeGenObjC/ppc-fragile-exception-context.m
+@@ -0,0 +1,4 @@
++// RUN: %clang_cc1 -triple powerpc-apple-darwin9 -fobjc-runtime=macosx-fragile-10.5 -fobjc-exceptions -fexceptions -emit-llvm -o - %s | FileCheck %s
++// CHECK: %struct._objc_exception_data = type { [192 x i32], [4 x ptr] }
++extern void operation(void);
++void test(void) { @try { operation(); } @catch (id value) {} }
+diff --git a/clang/test/Driver/darwin-header-search-libstdcxx.cpp b/clang/test/Driver/darwin-header-search-libstdcxx.cpp
+--- a/clang/test/Driver/darwin-header-search-libstdcxx.cpp
++++ b/clang/test/Driver/darwin-header-search-libstdcxx.cpp
+@@ -3,33 +3,15 @@
+ // General tests that the header search paths for libstdc++ detected by the
+ // driver and passed to CC1 are correct on Darwin platforms.
+ 
+-// Check ppc and ppc64
+-//
+-// RUN: %clang -no-canonical-prefixes %s -### -fsyntax-only 2>&1 \
+-// RUN:     -target ppc-apple-darwin \
+-// RUN:     -stdlib=libstdc++ \
+-// RUN:     -isysroot %S/Inputs/basic_darwin_sdk_libstdcxx_ppc \
+-// RUN:   | FileCheck -DSYSROOT=%S/Inputs/basic_darwin_sdk_libstdcxx_ppc --check-prefix=CHECK-LIBSTDCXX-PPC %s
+-// CHECK-LIBSTDCXX-PPC: "{{[^"]*}}clang{{[^"]*}}" "-cc1"
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1/powerpc-apple-darwin10"
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1/backward"
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0"
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0/powerpc-apple-darwin10"
+-// CHECK-LIBSTDCXX-PPC: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0/backward"
+-//
+-// RUN: %clang -no-canonical-prefixes %s -### -fsyntax-only 2>&1 \
+-// RUN:     -target ppc64-apple-darwin \
+-// RUN:     -stdlib=libstdc++ \
+-// RUN:     -isysroot %S/Inputs/basic_darwin_sdk_libstdcxx_ppc \
+-// RUN:   | FileCheck -DSYSROOT=%S/Inputs/basic_darwin_sdk_libstdcxx_ppc --check-prefix=CHECK-LIBSTDCXX-PPC64 %s
+-// CHECK-LIBSTDCXX-PPC64: "{{[^"]*}}clang{{[^"]*}}" "-cc1"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1/powerpc-apple-darwin10/ppc64"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.2.1/backward"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0/powerpc-apple-darwin10/ppc64"
+-// CHECK-LIBSTDCXX-PPC64: "-internal-isystem" "[[SYSROOT]]/usr/include/c++/4.0.0/backward"
++// PowerPC requires the selected GNU installation instead of Apple 4.2 headers.
++// RUN: not %clang %s -### -fsyntax-only -target powerpc-apple-darwin9 \
++// RUN:   -stdlib=libstdc++ --gcc-toolchain=%S/Inputs/missing-ppc-gcc \
++// RUN:   -isysroot %S/Inputs/basic_darwin_sdk_libstdcxx_ppc 2>&1 | FileCheck %s --check-prefix=PPC
++// RUN: not %clang %s -### -fsyntax-only -target powerpc64-apple-darwin9 \
++// RUN:   -stdlib=libstdc++ --gcc-toolchain=%S/Inputs/missing-ppc-gcc \
++// RUN:   -isysroot %S/Inputs/basic_darwin_sdk_libstdcxx_ppc 2>&1 | FileCheck %s --check-prefix=PPC
++// PPC: error: no such file or directory: 'PowerPC Darwin GCC C++ headers
++// PPC-NOT: /usr/include/c++/4.2.1
+ 
+ // Check x86 and x86_64
+ //
+diff --git a/clang/test/Driver/ppc-darwin-runtime.c b/clang/test/Driver/ppc-darwin-runtime.c
+--- /dev/null
++++ b/clang/test/Driver/ppc-darwin-runtime.c
+@@ -0,0 +1,56 @@
++// RUN: split-file %s %t
++// RUN: %clangxx -target powerpc-apple-darwin9 --gcc-toolchain=%t/gcc -stdlib=libstdc++ -rtlib=libgcc -resource-dir %t/resource -### %t/test.cpp 2>&1 | FileCheck %s --check-prefix=ORDER
++// RUN: %clangxx -target powerpc-apple-darwin9 --gcc-toolchain=%t/gcc -stdlib=libstdc++ -rtlib=libgcc -### %t/test.cpp 2>&1 | FileCheck %s --check-prefix=GNU
++// RUN: %clangxx -target powerpc-apple-darwin9 --gcc-toolchain=%t/gcc -stdlib=platform -rtlib=platform -### %t/test.cpp 2>&1 | FileCheck %s --check-prefix=GNU
++// RUN: %clangxx -target powerpc64-apple-darwin9 --gcc-toolchain=%t/gcc -stdlib=libstdc++ -rtlib=libgcc -### %t/test.cpp 2>&1 | FileCheck %s --check-prefix=GNU64
++// RUN: %clangxx -target powerpc-apple-darwin9 -stdlib=libc++ -rtlib=compiler-rt -resource-dir %t/resource -### %t/test.cpp 2>&1 | FileCheck %s --check-prefix=CRT
++// RUN: not %clang -target powerpc-apple-darwin9 --gcc-toolchain=%t/missing -rtlib=libgcc -### %t/test.c 2>&1 | FileCheck %s --check-prefix=MISSING-GNU
++// RUN: not %clang -target powerpc-apple-darwin9 -rtlib=compiler-rt -resource-dir %t/missing -### %t/test.c 2>&1 | FileCheck %s --check-prefix=MISSING-CRT
++// RUN: not %clang -target x86_64-apple-darwin10 -rtlib=libgcc -### %t/test.c 2>&1 | FileCheck %s --check-prefix=X86
++// ORDER: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++"
++// ORDER: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++/powerpc-apple-darwin9"
++// ORDER: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++/backward"
++// ORDER: "-internal-isystem" "{{[^"]*}}resource/include"
++// ORDER: "-internal-isystem" "{{[^"]*}}gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/include-fixed"
++// GNU-DAG: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++"
++// GNU-DAG: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++/powerpc-apple-darwin9"
++// GNU-DAG: "{{[^"]*}}gcc/lib/libgcc/libstdc++.6.dylib"
++// GNU-DAG: "{{[^"]*}}gcc/lib/libgcc/libgcc_s.1.1.dylib"
++// GNU-DAG: "{{[^"]*}}gcc/lib/libgcc/libatomic.dylib"
++// GNU-DAG: "{{[^"]*}}gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/libgcc.a"
++// GNU-DAG: "{{[^"]*}}gcc/lib/libgcc/libgcc_ehs.1.1.dylib"
++// GNU-DAG: "-internal-isystem" "{{[^"]*}}gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/include-fixed"
++// GNU-NOT: libclang_rt.osx.a
++// GNU64-DAG: "-internal-isystem" "{{[^"]*}}gcc/include/gcc16/c++/powerpc-apple-darwin9/ppc64"
++// GNU64-DAG: "{{[^"]*}}gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/ppc64/libgcc.a"
++// GNU64-DAG: "-internal-isystem" "{{[^"]*}}gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/include-fixed"
++// CRT: "-lc++"
++// CRT: "{{[^"]*}}resource/lib/darwin/libclang_rt.osx.a"
++// CRT-NOT: libgcc_s.1.1
++// MISSING-GNU: error: no such file or directory:
++// MISSING-CRT: error: no such file or directory: '{{[^"]*}}libclang_rt.osx.a'
++// X86: unsupported runtime library 'libgcc' for platform 'darwin'
++//--- test.cpp
++int main() { return 0; }
++//--- test.c
++int main(void) { return 0; }
++//--- gcc/include/gcc16/c++/powerpc-apple-darwin9/bits/c++config.h
++// Driver fixture.
++//--- gcc/lib/libgcc/libstdc++.6.dylib
++// Driver fixture.
++//--- gcc/lib/libgcc/libgcc_s.1.1.dylib
++// Driver fixture.
++//--- gcc/lib/libgcc/libatomic.dylib
++// Driver fixture.
++//--- gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/libgcc.a
++// Driver fixture.
++//--- resource/lib/darwin/libclang_rt.osx.a
++// Driver fixture.
++//--- gcc/include/gcc16/c++/powerpc-apple-darwin9/ppc64/bits/c++config.h
++// Driver fixture.
++//--- gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/ppc64/libgcc.a
++// Driver fixture.
++//--- gcc/lib/libgcc/libgcc_ehs.1.1.dylib
++// Driver fixture.
++//--- gcc/lib/gcc16/gcc/powerpc-apple-darwin9/16.2.0/include-fixed/math.h
++// Fixed SDK header fixture.
+diff --git a/clang/test/Layout/ppc-darwin32-records.cpp b/clang/test/Layout/ppc-darwin32-records.cpp
+--- /dev/null
++++ b/clang/test/Layout/ppc-darwin32-records.cpp
+@@ -0,0 +1,30 @@
++// RUN: %clang_cc1 -triple powerpc-apple-darwin9 -std=c++11 -fsyntax-only %s
++// RUN: %clang_cc1 -triple powerpc-apple-darwin10 -std=c++11 -fsyntax-only %s
++#define SIZE(T, N) static_assert(sizeof(T) == N, #T " size")
++#define PREF(T, N) static_assert(__alignof__(T) == N, #T " preferred alignment")
++struct DI { double d; int i; }; SIZE(DI,16); PREF(DI,8);
++struct LI { long long l; int i; }; SIZE(LI,16); PREF(LI,8);
++struct Nested { DI d; int i; }; SIZE(Nested,24); PREF(Nested,8);
++struct ID { int i; double d; }; SIZE(ID,12); PREF(ID,4);
++struct IDI { int i; DI d; }; SIZE(IDI,20); PREF(IDI,4);
++union UD { double d; int i; }; SIZE(UD,8); PREF(UD,8);
++union UI { int i; double d; }; SIZE(UI,8); PREF(UI,8);
++union UC { char c[12]; double d; }; SIZE(UC,16); PREF(UC,8);
++struct UID { UI u; char c; }; SIZE(UID,16); PREF(UID,8);
++struct __attribute__((packed)) Packed { double d; char c; };
++SIZE(Packed,9); PREF(Packed,1);
++struct PFD { double d __attribute__((packed)); char c; };
++SIZE(PFD,16); PREF(PFD,8);
++struct PFS { DI d __attribute__((packed)); char c; }; SIZE(PFS,24); PREF(PFS,8);
++struct NP { NP(); double d; char c; }; SIZE(NP,16); PREF(NP,8);
++struct Derived : NP { char c; }; SIZE(Derived,12); PREF(Derived,4);
++struct Pod { double d; char c; };
++struct PodDerived : Pod { char c; }; SIZE(PodDerived,24); PREF(PodDerived,8);
++static_assert(alignof(double)==4 && alignof(long long)==4, "scalar ABI alignment");
++static_assert(alignof(DI)==4, "language record alignment");
++static_assert(__builtin_offsetof(IDI,d)==4, "non-leading record offset");
++static_assert(__builtin_offsetof(Derived,c)==9, "base tail padding");
++#pragma pack(push, 1)
++struct PragmaPacked { double d; char c; };
++#pragma pack(pop)
++SIZE(PragmaPacked,9); PREF(PragmaPacked,1);
